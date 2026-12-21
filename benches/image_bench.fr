@@ -1,0 +1,109 @@
+use std::bench::{Bencher, black_box};
+
+use image::{ColorType, FilterType, Image, bmp, png, qoi, tga};
+
+fn make_test_image(w: u32, h: u32) -> Image {
+    let mut img = Image::new(w, h, ColorType::Rgba8);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 255) / w) as u8;
+            let g = ((y * 255) / h) as u8;
+            let b = (((x + y) * 3) & 0xff) as u8;
+            img.put_pixel_rgba(x, y, [r, g, b, 255]);
+        }
+    }
+    img
+}
+
+#[bench]
+fn png_encode_128x128(b: &mut Bencher) {
+    let img = make_test_image(128, 128);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = png::encode(black_box(&img)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn png_decode_128x128(b: &mut Bencher) {
+    let img = make_test_image(128, 128);
+    let encoded = png::encode(&img).unwrap();
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let dec = png::decode(black_box(encoded.as_slice())).unwrap();
+        black_box(dec.as_bytes().len())
+    });
+}
+
+#[bench]
+fn qoi_encode_256x256(b: &mut Bencher) {
+    let img = make_test_image(256, 256);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = qoi::encode(black_box(&img)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn qoi_decode_256x256(b: &mut Bencher) {
+    let img = make_test_image(256, 256);
+    let encoded = qoi::encode(&img).unwrap();
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let dec = qoi::decode(black_box(encoded.as_slice())).unwrap();
+        black_box(dec.as_bytes().len())
+    });
+}
+
+#[bench]
+fn bmp_encode_256x256(b: &mut Bencher) {
+    let img = make_test_image(256, 256);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = bmp::encode(black_box(&img)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn tga_encode_256x256(b: &mut Bencher) {
+    let img = make_test_image(256, 256);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = tga::encode(black_box(&img)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn resize_bilinear_256_to_128(b: &mut Bencher) {
+    let img = make_test_image(256, 256);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = black_box(&img).resize(128, 128, FilterType::Triangle);
+        black_box(out.as_bytes().len())
+    });
+}
+
+#[bench]
+fn jpeg_encode_128x128(b: &mut Bencher) {
+    let img = make_test_image(128, 128);
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let out = image::jpeg::encode(black_box(&img)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn jpeg_decode_128x128(b: &mut Bencher) {
+    let img = make_test_image(128, 128);
+    let encoded = image::jpeg::encode(&img).unwrap();
+    b.set_bytes(img.as_bytes().len() as u64);
+    b.iter(|| {
+        let dec = image::jpeg::decode(black_box(encoded.as_slice())).unwrap();
+        black_box(dec.as_bytes().len())
+    });
+}

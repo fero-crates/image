@@ -1,0 +1,219 @@
+//! Truevision TGA decoder and encoder (uncompressed and RLE, 8/24/32-bit).
+
+use crate::{
+    buffer::Image,
+    color::ColorType,
+    error::{ImageError, ImageResult},
+};
+
+#[inline]
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+/// Decodes an uncompressed or RLE-compressed 8/24/32-bit TGA image.
+pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
+    if bytes.len() < 18 {
+        return Err(ImageError::Decoding("truncated TGA header".to_string()));
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    if color_map_type != 0 {
+        return Err(ImageError::Unsupported(
+            "color-mapped TGA is not supported".to_string(),
+        ));
+    }
+    let rle = match image_type {
+        2 | 3 => false,
+        10 | 11 => true,
+        _ => {
+            return Err(ImageError::Unsupported(
+                format!("unsupported TGA image type {}", image_type),
+            ));
+        }
+    };
+    let width = le_u16(bytes, 12) as u32;
+    let height = le_u16(bytes, 14) as u32;
+    let pixel_depth = bytes[16];
+    let desc = bytes[17];
+    let top_origin = (desc & 0x20) != 0;
+    let right_origin = (desc & 0x10) != 0;
+    if width == 0 || height == 0 {
+        return Err(ImageError::Decoding("TGA has zero dimensions".to_string()));
+    }
+    let color = match (image_type, pixel_depth) {
+        (3 | 11, 8) => ColorType::L8,
+        (2 | 10, 24) => ColorType::Rgb8,
+        (2 | 10, 32) => ColorType::Rgba8,
+        _ => {
+            return Err(ImageError::Unsupported(
+                format!(
+                "unsupported TGA type={} depth={}",
+                image_type, pixel_depth
+            ),
+            ));
+        }
+    };
+    let bpp = color.bytes_per_pixel();
+    let mut pos = 18 + id_len;
+    let total_pixels = width as usize * height as usize;
+    let mut pixels = vec![0u8; total_pixels * bpp];
+
+    if !rle {
+        let need = total_pixels * bpp;
+        if pos + need > bytes.len() {
+            return Err(ImageError::Decoding("truncated TGA pixel data".to_string()));
+        }
+        pixels.copy_from_slice(&bytes[pos..pos + need]);
+    } else {
+        let mut written = 0usize;
+        while written < total_pixels {
+            if pos >= bytes.len() {
+                return Err(ImageError::Decoding("truncated TGA RLE stream".to_string()));
+            }
+            let header = bytes[pos];
+            pos += 1;
+            let count = (header & 0x7f) as usize + 1;
+            if written + count > total_pixels {
+                return Err(ImageError::Decoding(
+                    "TGA RLE packet overflows image".to_string(),
+                ));
+            }
+            if (header & 0x80) != 0 {
+                if pos + bpp > bytes.len() {
+                    return Err(ImageError::Decoding("truncated TGA RLE pixel".to_string()));
+                }
+                let px = &bytes[pos..pos + bpp];
+                pos += bpp;
+                for _ in 0..count {
+                    let off = written * bpp;
+                    pixels[off..off + bpp].copy_from_slice(px);
+                    written += 1;
+                }
+            } else {
+                let need = count * bpp;
+                if pos + need > bytes.len() {
+                    return Err(ImageError::Decoding("truncated TGA raw packet".to_string()));
+                }
+                let off = written * bpp;
+                pixels[off..off + need].copy_from_slice(&bytes[pos..pos + need]);
+                pos += need;
+                written += count;
+            }
+        }
+    }
+
+    // Reorder BGR(A) -> RGB(A) and orient top-left.
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; pixels.len()];
+    for sy in 0..h {
+        let dy = if top_origin { sy } else { h - 1 - sy };
+        for sx in 0..w {
+            let dx = if right_origin { w - 1 - sx } else { sx };
+            let s = (sy * w + sx) * bpp;
+            let d = (dy * w + dx) * bpp;
+            if bpp == 1 {
+                out[d] = pixels[s];
+            } else {
+                out[d] = pixels[s + 2];
+                out[d + 1] = pixels[s + 1];
+                out[d + 2] = pixels[s];
+                if bpp == 4 {
+                    out[d + 3] = pixels[s + 3];
+                }
+            }
+        }
+    }
+    Image::from_raw(width, height, color, out)
+}
+
+/// Encodes an [`Image`] as an RLE-compressed top-left-origin TGA image.
+pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
+    if img.width() == 0 || img.height() == 0 || img.width() > 65535 || img.height() > 65535 {
+        return Err(ImageError::Encoding("invalid TGA dimensions".to_string()));
+    }
+    let converted = match img.color() {
+        ColorType::La8 => img.to_rgba8(),
+        _ => img.clone(),
+    };
+    let (image_type, bpp, desc) = match converted.color() {
+        ColorType::L8 => (11u8, 1usize, 0x20u8),
+        ColorType::Rgb8 => (10u8, 3usize, 0x20u8),
+        _ => (10u8, 4usize, 0x28u8),
+    };
+
+    let mut out = Vec::with_capacity(18 + converted.as_bytes().len());
+    out.push(0); // id length
+    out.push(0); // color map type
+    out.push(image_type);
+    for _ in 0..9 {
+        out.push(0);
+    }
+    let w = converted.width() as u16;
+    let h = converted.height() as u16;
+    out.push(w as u8);
+    out.push((w >> 8) as u8);
+    out.push(h as u8);
+    out.push((h >> 8) as u8);
+    out.push((bpp * 8) as u8);
+    out.push(desc);
+
+    let src = converted.as_bytes();
+    let total = converted.width() as usize * converted.height() as usize;
+    let mut i = 0usize;
+    while i < total {
+        // Measure run of identical pixels (max 128).
+        let mut run = 1usize;
+        while run < 128 && i + run < total && pixel_eq(src, i, i + run, bpp) {
+            run += 1;
+        }
+        if run >= 2 {
+            out.push(0x80 | (run as u8 - 1));
+            push_tga_pixel(&mut out, src, i * bpp, bpp);
+            i += run;
+        } else {
+            let start = i;
+            let mut raw = 1usize;
+            while raw < 128 && start + raw < total {
+                if start + raw + 1 < total && pixel_eq(src, start + raw, start + raw + 1, bpp) {
+                    break;
+                }
+                raw += 1;
+            }
+            out.push(raw as u8 - 1);
+            for k in 0..raw {
+                push_tga_pixel(&mut out, src, (start + k) * bpp, bpp);
+            }
+            i += raw;
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn pixel_eq(src: &[u8], a: usize, b: usize, bpp: usize) -> bool {
+    let oa = a * bpp;
+    let ob = b * bpp;
+    for k in 0..bpp {
+        if src[oa + k] != src[ob + k] {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn push_tga_pixel(out: &mut Vec<u8>, src: &[u8], off: usize, bpp: usize) {
+    if bpp == 1 {
+        out.push(src[off]);
+    } else {
+        out.push(src[off + 2]);
+        out.push(src[off + 1]);
+        out.push(src[off]);
+        if bpp == 4 {
+            out.push(src[off + 3]);
+        }
+    }
+}

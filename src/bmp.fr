@@ -1,0 +1,160 @@
+//! Uncompressed 24-bit and 32-bit Windows BMP decoder and encoder.
+
+use crate::{
+    buffer::Image,
+    color::ColorType,
+    error::{ImageError, ImageResult},
+};
+
+#[inline]
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+#[inline]
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    (b[off] as u32)
+        | ((b[off + 1] as u32) << 8)
+        | ((b[off + 2] as u32) << 16)
+        | ((b[off + 3] as u32) << 24)
+}
+
+#[inline]
+fn put_le16(out: &mut Vec<u8>, v: u16) {
+    out.push(v as u8);
+    out.push((v >> 8) as u8);
+}
+
+#[inline]
+fn put_le32(out: &mut Vec<u8>, v: u32) {
+    out.push(v as u8);
+    out.push((v >> 8) as u8);
+    out.push((v >> 16) as u8);
+    out.push((v >> 24) as u8);
+}
+
+/// Decodes an uncompressed 24-bit RGB or 32-bit BGRA BMP image.
+pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err(ImageError::Decoding("invalid BMP header".to_string()));
+    }
+    let data_offset = le_u32(bytes, 10) as usize;
+    let dib_size = le_u32(bytes, 14);
+    if dib_size < 40 {
+        return Err(ImageError::Unsupported(
+            "unsupported BMP DIB header".to_string(),
+        ));
+    }
+    let raw_w = le_u32(bytes, 18) as i32;
+    let raw_h = le_u32(bytes, 22) as i32;
+    if raw_w <= 0 || raw_h == 0 {
+        return Err(ImageError::Decoding("invalid BMP dimensions".to_string()));
+    }
+    let width = raw_w as u32;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    let planes = le_u16(bytes, 26);
+    let bpp_bits = le_u16(bytes, 28);
+    let compression = le_u32(bytes, 30);
+    if planes != 1 || (compression != 0 && compression != 3) {
+        return Err(ImageError::Unsupported(
+            format!(
+            "unsupported BMP planes={} compression={}",
+            planes, compression
+        ),
+        ));
+    }
+    if bpp_bits != 24 && bpp_bits != 32 {
+        return Err(ImageError::Unsupported(
+            format!("unsupported BMP bit depth {}", bpp_bits),
+        ));
+    }
+
+    let in_bpp = (bpp_bits / 8) as usize;
+    let row_stride = ((width as usize * in_bpp) + 3) & !3;
+    if data_offset + row_stride * height as usize > bytes.len() {
+        return Err(ImageError::Decoding("truncated BMP pixel data".to_string()));
+    }
+
+    let color = if in_bpp == 4 {
+        ColorType::Rgba8
+    } else {
+        ColorType::Rgb8
+    };
+    let mut out = vec![0u8; width as usize * height as usize * in_bpp];
+    for y in 0..height as usize {
+        let src_row = if top_down { y } else { height as usize - 1 - y };
+        let src_base = data_offset + src_row * row_stride;
+        let dst_base = y * width as usize * in_bpp;
+        for x in 0..width as usize {
+            let s = src_base + x * in_bpp;
+            let d = dst_base + x * in_bpp;
+            out[d] = bytes[s + 2];
+            out[d + 1] = bytes[s + 1];
+            out[d + 2] = bytes[s];
+            if in_bpp == 4 {
+                out[d + 3] = bytes[s + 3];
+            }
+        }
+    }
+    Image::from_raw(width, height, color, out)
+}
+
+/// Encodes an [`Image`] as an uncompressed BMP (32-bit BGRA if alpha, else 24-bit BGR).
+pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
+    if img.width() == 0 || img.height() == 0 {
+        return Err(ImageError::Encoding(
+            "cannot encode zero-sized BMP".to_string(),
+        ));
+    }
+    let has_alpha = img.color().has_alpha();
+    let src_img = if has_alpha {
+        img.to_rgba8()
+    } else {
+        img.to_rgb8()
+    };
+    let w = src_img.width() as usize;
+    let h = src_img.height() as usize;
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let row_stride = (w * bpp + 3) & !3;
+    let pixel_bytes = row_stride * h;
+    let file_size = 54 + pixel_bytes;
+
+    let mut out = Vec::with_capacity(file_size);
+    // File header (14 bytes)
+    out.extend_from_slice(b"BM");
+    put_le32(&mut out, file_size as u32);
+    put_le32(&mut out, 0);
+    put_le32(&mut out, 54);
+    // BITMAPINFOHEADER (40 bytes)
+    put_le32(&mut out, 40);
+    put_le32(&mut out, src_img.width());
+    put_le32(&mut out, src_img.height());
+    put_le16(&mut out, 1);
+    put_le16(&mut out, (bpp * 8) as u16);
+    put_le32(&mut out, 0);
+    put_le32(&mut out, pixel_bytes as u32);
+    put_le32(&mut out, 2835);
+    put_le32(&mut out, 2835);
+    put_le32(&mut out, 0);
+    put_le32(&mut out, 0);
+
+    let src = src_img.as_bytes();
+    let pad = row_stride - w * bpp;
+    for y in 0..h {
+        let row = (h - 1 - y) * w * bpp;
+        for x in 0..w {
+            let p = row + x * bpp;
+            out.push(src[p + 2]);
+            out.push(src[p + 1]);
+            out.push(src[p]);
+            if bpp == 4 {
+                out.push(src[p + 3]);
+            }
+        }
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    Ok(out)
+}

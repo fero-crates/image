@@ -1,0 +1,1038 @@
+//! Pure-Fero WebP (`.webp`) lossless (`VP8L` / RFC 9649) decoder and encoder.
+//!
+//! Supports RIFF `WEBP` containers (`VP8L` and extended `VP8X` + `VP8L`), all four VP8L spatial
+//! transforms (Predictor, Cross-Color, Subtract-Green, Color-Indexing), meta-Huffman prefix
+//! groups, color caches, and LZ77 backward references.
+
+use crate::{
+    buffer::Image,
+    color::ColorType,
+    error::{ImageError, ImageResult},
+};
+
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+const DISTANCE_MAP: [(i32, i32); 120] = [
+    (0, 1),
+    (1, 0),
+    (1, 1),
+    (-1, 1),
+    (0, 2),
+    (2, 0),
+    (1, 2),
+    (-1, 2),
+    (2, 1),
+    (-2, 1),
+    (2, 2),
+    (-2, 2),
+    (0, 3),
+    (3, 0),
+    (1, 3),
+    (-1, 3),
+    (3, 1),
+    (-3, 1),
+    (2, 3),
+    (-2, 3),
+    (3, 2),
+    (-3, 2),
+    (0, 4),
+    (4, 0),
+    (1, 4),
+    (-1, 4),
+    (4, 1),
+    (-4, 1),
+    (3, 3),
+    (-3, 3),
+    (2, 4),
+    (-2, 4),
+    (4, 2),
+    (-4, 2),
+    (0, 5),
+    (3, 4),
+    (-3, 4),
+    (4, 3),
+    (-4, 3),
+    (5, 0),
+    (1, 5),
+    (-1, 5),
+    (5, 1),
+    (-5, 1),
+    (2, 5),
+    (-2, 5),
+    (5, 2),
+    (-5, 2),
+    (4, 4),
+    (-4, 4),
+    (3, 5),
+    (-3, 5),
+    (5, 3),
+    (-5, 3),
+    (0, 6),
+    (6, 0),
+    (1, 6),
+    (-1, 6),
+    (6, 1),
+    (-6, 1),
+    (2, 6),
+    (-2, 6),
+    (6, 2),
+    (-6, 2),
+    (4, 5),
+    (-4, 5),
+    (5, 4),
+    (-5, 4),
+    (3, 6),
+    (-3, 6),
+    (6, 3),
+    (-6, 3),
+    (0, 7),
+    (7, 0),
+    (1, 7),
+    (-1, 7),
+    (5, 5),
+    (-5, 5),
+    (7, 1),
+    (-7, 1),
+    (4, 6),
+    (-4, 6),
+    (6, 4),
+    (-6, 4),
+    (2, 7),
+    (-2, 7),
+    (7, 2),
+    (-7, 2),
+    (3, 7),
+    (-3, 7),
+    (7, 3),
+    (-7, 3),
+    (5, 6),
+    (-5, 6),
+    (6, 5),
+    (-6, 5),
+    (8, 0),
+    (4, 7),
+    (-4, 7),
+    (7, 4),
+    (-7, 4),
+    (8, 1),
+    (8, 2),
+    (6, 6),
+    (-6, 6),
+    (8, 3),
+    (5, 7),
+    (-5, 7),
+    (7, 5),
+    (-7, 5),
+    (8, 4),
+    (6, 7),
+    (-6, 7),
+    (7, 6),
+    (-7, 6),
+    (8, 5),
+    (7, 7),
+    (-7, 7),
+    (8, 6),
+    (8, 7),
+];
+
+/// LSB-first bit reader used by VP8L.
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> BitReader<'a> {
+        BitReader {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self) {
+        while self.bits <= 56 && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> ImageResult<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.fill();
+        if self.bits < n {
+            return Err(ImageError::Decoding(
+                "unexpected EOF in VP8L bitstream".to_string(),
+            ));
+        }
+        let mask = (1u64 << n) - 1;
+        let v = (self.buf & mask) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(v)
+    }
+}
+
+/// LSB-first bit writer used by VP8L encoder.
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        BitWriter {
+            out: Vec::new(),
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, val: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        self.buf |= ((val as u64) & ((1u64 << n) - 1)) << self.bits;
+        self.bits += n;
+        while self.bits >= 8 {
+            self.out.push((self.buf & 0xff) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.buf & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+/// Binary-tree canonical prefix decoder for VP8L Huffman codes (max 15-bit codes).
+#[derive(Clone)]
+struct HuffmanTree {
+    /// Positive value = leaf symbol, negative or >= 0x1_0000 = internal node child pair index.
+    single_symbol: Option<u32>,
+    /// Left/right child indices (`-1` = empty, `< 0` unused; leaf stored in `leaf_sym`).
+    left: Vec<i32>,
+    right: Vec<i32>,
+    leaf_sym: Vec<i32>,
+}
+
+impl HuffmanTree {
+    fn single(sym: u32) -> HuffmanTree {
+        HuffmanTree {
+            single_symbol: Some(sym),
+            left: Vec::new(),
+            right: Vec::new(),
+            leaf_sym: Vec::new(),
+        }
+    }
+
+    fn from_code_lengths(lengths: &[u32]) -> ImageResult<HuffmanTree> {
+        let mut max_bits = 0u32;
+        let mut non_zero = 0usize;
+        let mut last_sym = 0u32;
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 15 {
+                return Err(ImageError::Decoding(
+                    "VP8L Huffman code length > 15".to_string(),
+                ));
+            }
+            if l > 0 {
+                non_zero += 1;
+                last_sym = sym as u32;
+                if l > max_bits {
+                    max_bits = l;
+                }
+            }
+        }
+        if non_zero == 0 {
+            return Ok(HuffmanTree::single(0));
+        }
+        if non_zero == 1 {
+            return Ok(HuffmanTree::single(last_sym));
+        }
+
+        let mut bl_count = [0u32; 16];
+        for &l in lengths.iter() {
+            if l > 0 {
+                bl_count[l as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=max_bits as usize {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+
+        let mut tree = HuffmanTree {
+            single_symbol: None,
+            left: vec![-1],
+            right: vec![-1],
+            leaf_sym: vec![-1],
+        };
+
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let c = next_code[len as usize];
+            next_code[len as usize] += 1;
+            // VP8L canonical codes are read MSB-first from the canonical code (which means
+            // LSB-first bit order in the stream matches bit-reversed canonical code).
+            let mut node = 0usize;
+            for b in (0..len).rev() {
+                let bit = (c >> b) & 1;
+                let next = if bit == 0 {
+                    tree.left[node]
+                } else {
+                    tree.right[node]
+                };
+                if next == -1 {
+                    let idx = tree.left.len() as i32;
+                    tree.left.push(-1);
+                    tree.right.push(-1);
+                    tree.leaf_sym.push(-1);
+                    if bit == 0 {
+                        tree.left[node] = idx;
+                    } else {
+                        tree.right[node] = idx;
+                    }
+                    node = idx as usize;
+                } else {
+                    node = next as usize;
+                }
+            }
+            tree.leaf_sym[node] = sym as i32;
+        }
+        Ok(tree)
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader) -> ImageResult<u32> {
+        if let Some(sym) = self.single_symbol {
+            return Ok(sym);
+        }
+        let mut node = 0usize;
+        loop {
+            let bit = br.read_bits(1)?;
+            let next = if bit == 0 {
+                self.left[node]
+            } else {
+                self.right[node]
+            };
+            if next < 0 {
+                return Err(ImageError::Decoding(
+                    "invalid VP8L Huffman code".to_string(),
+                ));
+            }
+            node = next as usize;
+            let sym = self.leaf_sym[node];
+            if sym >= 0 {
+                return Ok(sym as u32);
+            }
+        }
+    }
+}
+
+fn read_huffman_code(br: &mut BitReader, alphabet_size: usize) -> ImageResult<HuffmanTree> {
+    let simple = br.read_bits(1)?;
+    if simple == 1 {
+        let num_symbols = br.read_bits(1)? + 1;
+        let is_first_8bits = br.read_bits(1)?;
+        let sym0 = br.read_bits(if is_first_8bits == 1 { 8 } else { 1 })?;
+        if num_symbols == 1 {
+            return Ok(HuffmanTree::single(sym0));
+        }
+        let sym1 = br.read_bits(8)?;
+        let mut lengths = vec![0u32; alphabet_size.max(sym0 as usize + 1).max(sym1 as usize + 1)];
+        lengths[sym0 as usize] = 1;
+        lengths[sym1 as usize] = 1;
+        return HuffmanTree::from_code_lengths(&lengths);
+    }
+
+    // Normal code-length-encoded Huffman tree
+    let num_code_lengths = br.read_bits(4)? as usize + 4;
+    if num_code_lengths > 19 {
+        return Err(ImageError::Decoding(
+            "invalid VP8L code length count".to_string(),
+        ));
+    }
+    let mut cl_lengths = [0u32; 19];
+    for i in 0..num_code_lengths {
+        cl_lengths[CODE_LENGTH_ORDER[i]] = br.read_bits(3)?;
+    }
+    let cl_tree = HuffmanTree::from_code_lengths(&cl_lengths)?;
+
+    let max_symbol = if br.read_bits(1)? == 1 {
+        let len_nbits = 2 + 2 * br.read_bits(3)?;
+        let ms = br.read_bits(len_nbits)? as usize + 2;
+        ms.min(alphabet_size)
+    } else {
+        alphabet_size
+    };
+
+    let mut code_lengths = vec![0u32; alphabet_size];
+    let mut prev_len = 8u32;
+    let mut sym = 0usize;
+    let mut rem = max_symbol;
+    while sym < alphabet_size && rem > 0 {
+        rem -= 1;
+        let code = cl_tree.decode(br)?;
+        if code < 16 {
+            code_lengths[sym] = code;
+            if code != 0 {
+                prev_len = code;
+            }
+            sym += 1;
+        } else if code == 16 {
+            let repeat = br.read_bits(2)? as usize + 3;
+            if sym + repeat > alphabet_size {
+                return Err(ImageError::Decoding(
+                    "VP8L Huffman repeat overflow".to_string(),
+                ));
+            }
+            for _ in 0..repeat {
+                code_lengths[sym] = prev_len;
+                sym += 1;
+            }
+        } else if code == 17 {
+            let repeat = br.read_bits(3)? as usize + 3;
+            if sym + repeat > alphabet_size {
+                return Err(ImageError::Decoding(
+                    "VP8L Huffman zero repeat overflow".to_string(),
+                ));
+            }
+            sym += repeat;
+        } else if code == 18 {
+            let repeat = br.read_bits(7)? as usize + 11;
+            if sym + repeat > alphabet_size {
+                return Err(ImageError::Decoding(
+                    "VP8L Huffman long zero repeat overflow".to_string(),
+                ));
+            }
+            sym += repeat;
+        }
+    }
+
+    HuffmanTree::from_code_lengths(&code_lengths)
+}
+
+#[derive(Clone)]
+struct HuffmanGroup {
+    green: HuffmanTree,
+    red: HuffmanTree,
+    blue: HuffmanTree,
+    alpha: HuffmanTree,
+    dist: HuffmanTree,
+}
+
+fn decode_prefix_value(br: &mut BitReader, prefix_code: u32) -> ImageResult<u32> {
+    if prefix_code < 4 {
+        return Ok(prefix_code + 1);
+    }
+    let extra_bits = (prefix_code - 2) >> 1;
+    let offset = (2 + (prefix_code & 1)) << extra_bits;
+    let extra = br.read_bits(extra_bits)?;
+    Ok(offset + extra + 1)
+}
+
+fn plane_code_to_distance(xsize: usize, plane_code: u32) -> usize {
+    if plane_code > 120 {
+        return (plane_code - 120) as usize;
+    }
+    let (dx, dy) = DISTANCE_MAP[(plane_code - 1) as usize];
+    let dist = dy * (xsize as i32) + dx;
+    if dist < 1 { 1 } else { dist as usize }
+}
+
+fn sub_size(size: u32, bits: u32) -> u32 {
+    (size + (1u32 << bits) - 1) >> bits
+}
+
+#[derive(Clone)]
+enum Transform {
+    Predictor { bits: u32, data: Vec<u32> },
+    CrossColor { bits: u32, data: Vec<u32> },
+    SubtractGreen,
+    ColorIndexing { palette: Vec<u32>, width_bits: u32 },
+}
+
+fn decode_vp8l_image_stream(
+    br: &mut BitReader,
+    width: u32,
+    height: u32,
+    is_top_level: bool,
+) -> ImageResult<Vec<u32>> {
+    let mut cur_w = width;
+    let mut transforms: Vec<Transform> = Vec::new();
+
+    if is_top_level {
+        while br.read_bits(1)? == 1 {
+            let t_type = br.read_bits(2)?;
+            match t_type {
+                0 => {
+                    let bits = br.read_bits(3)? + 2;
+                    let tw = sub_size(cur_w, bits);
+                    let th = sub_size(height, bits);
+                    let data = decode_vp8l_image_stream(br, tw, th, false)?;
+                    transforms.push(Transform::Predictor { bits, data });
+                }
+                1 => {
+                    let bits = br.read_bits(3)? + 2;
+                    let tw = sub_size(cur_w, bits);
+                    let th = sub_size(height, bits);
+                    let data = decode_vp8l_image_stream(br, tw, th, false)?;
+                    transforms.push(Transform::CrossColor { bits, data });
+                }
+                2 => {
+                    transforms.push(Transform::SubtractGreen);
+                }
+                3 => {
+                    let table_size = br.read_bits(8)? + 1;
+                    let mut palette = decode_vp8l_image_stream(br, table_size, 1, false)?;
+                    for i in 1..palette.len() {
+                        palette[i] = add_pixels(palette[i], palette[i - 1]);
+                    }
+                    let width_bits = if table_size <= 2 {
+                        3
+                    } else if table_size <= 4 {
+                        2
+                    } else if table_size <= 16 {
+                        1
+                    } else {
+                        0
+                    };
+                    cur_w = sub_size(cur_w, width_bits);
+                    transforms.push(Transform::ColorIndexing {
+                        palette,
+                        width_bits,
+                    });
+                }
+                _ => {
+                    return Err(ImageError::Decoding(
+                        "invalid VP8L transform type".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let color_cache_bits = if br.read_bits(1)? == 1 {
+        let b = br.read_bits(4)?;
+        if b < 1 || b > 11 {
+            return Err(ImageError::Decoding(
+                "invalid VP8L color cache bits".to_string(),
+            ));
+        }
+        b
+    } else {
+        0
+    };
+    let color_cache_size = if color_cache_bits > 0 {
+        1usize << color_cache_bits
+    } else {
+        0
+    };
+
+    let mut meta_bits = 0u32;
+    let mut meta_image: Vec<u32> = Vec::new();
+    let mut num_groups = 1usize;
+    if is_top_level && br.read_bits(1)? == 1 {
+        meta_bits = br.read_bits(3)? + 2;
+        let mw = sub_size(cur_w, meta_bits);
+        let mh = sub_size(height, meta_bits);
+        meta_image = decode_vp8l_image_stream(br, mw, mh, false)?;
+        let mut max_g = 0u32;
+        for &p in meta_image.iter() {
+            let g = (p >> 8) & 0xffff;
+            if g > max_g {
+                max_g = g;
+            }
+        }
+        num_groups = max_g as usize + 1;
+    }
+
+    let green_alpha_size = 256 + 24 + color_cache_size;
+    let mut groups = Vec::with_capacity(num_groups);
+    for _ in 0..num_groups {
+        let green = read_huffman_code(br, green_alpha_size)?;
+        let red = read_huffman_code(br, 256)?;
+        let blue = read_huffman_code(br, 256)?;
+        let alpha = read_huffman_code(br, 256)?;
+        let dist = read_huffman_code(br, 40)?;
+        groups.push(HuffmanGroup {
+            green,
+            red,
+            blue,
+            alpha,
+            dist,
+        });
+    }
+
+    let total_pixels = (cur_w as usize) * (height as usize);
+    let mut pixels = vec![0u32; total_pixels];
+    let mut color_cache = vec![0u32; color_cache_size];
+    let meta_w = if meta_bits > 0 {
+        sub_size(cur_w, meta_bits) as usize
+    } else {
+        0
+    };
+
+    let mut i = 0usize;
+    while i < total_pixels {
+        let g_idx = if meta_bits > 0 {
+            let x = i % (cur_w as usize);
+            let y = i / (cur_w as usize);
+            let mi = (y >> meta_bits) * meta_w + (x >> meta_bits);
+            ((meta_image[mi] >> 8) & 0xffff) as usize
+        } else {
+            0
+        };
+        let grp = &groups[g_idx];
+        let sym = grp.green.decode(br)?;
+        if sym < 256 {
+            let r = grp.red.decode(br)?;
+            let b = grp.blue.decode(br)?;
+            let a = grp.alpha.decode(br)?;
+            let argb = (a << 24) | (r << 16) | (sym << 8) | b;
+            pixels[i] = argb;
+            if color_cache_bits > 0 {
+                let hash = (argb.wrapping_mul(0x1e35a7bd)) >> (32 - color_cache_bits);
+                color_cache[hash as usize] = argb;
+            }
+            i += 1;
+        } else if sym < 256 + 24 {
+            let len = decode_prefix_value(br, sym - 256)? as usize;
+            let dist_sym = grp.dist.decode(br)?;
+            let plane_code = decode_prefix_value(br, dist_sym)?;
+            let dist = plane_code_to_distance(cur_w as usize, plane_code);
+            if dist > i || i + len > total_pixels {
+                return Err(ImageError::Decoding(
+                    "VP8L LZ77 back-reference out of bounds".to_string(),
+                ));
+            }
+            for _ in 0..len {
+                let p = pixels[i - dist];
+                pixels[i] = p;
+                if color_cache_bits > 0 {
+                    let hash = (p.wrapping_mul(0x1e35a7bd)) >> (32 - color_cache_bits);
+                    color_cache[hash as usize] = p;
+                }
+                i += 1;
+            }
+        } else {
+            let cache_idx = (sym - 256 - 24) as usize;
+            if cache_idx >= color_cache.len() {
+                return Err(ImageError::Decoding(
+                    "VP8L color cache index out of bounds".to_string(),
+                ));
+            }
+            let p = color_cache[cache_idx];
+            pixels[i] = p;
+            i += 1;
+        }
+    }
+
+    // Apply inverse transforms in reverse order
+    for t in transforms.iter().rev() {
+        match t {
+            Transform::SubtractGreen => {
+                for p in pixels.iter_mut() {
+                    let a = *p & 0xff00_0000;
+                    let r = (*p >> 16) & 0xff;
+                    let g = (*p >> 8) & 0xff;
+                    let b = *p & 0xff;
+                    let nr = (r + g) & 0xff;
+                    let nb = (b + g) & 0xff;
+                    *p = a | (nr << 16) | (g << 8) | nb;
+                }
+            }
+            Transform::CrossColor { bits, data } => {
+                let tw = sub_size(cur_w, *bits) as usize;
+                let w = cur_w as usize;
+                let h = height as usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let cte = data[(y >> *bits) * tw + (x >> *bits)];
+                        let g2r = (cte & 0xff) as u8 as i8 as i32;
+                        let g2b = ((cte >> 8) & 0xff) as u8 as i8 as i32;
+                        let r2b = ((cte >> 16) & 0xff) as u8 as i8 as i32;
+                        let p = pixels[y * w + x];
+                        let a = p & 0xff00_0000;
+                        let g = ((p >> 8) & 0xff) as u8 as i8 as i32;
+                        let mut r = ((p >> 16) & 0xff) as i32;
+                        let mut b = (p & 0xff) as i32;
+                        r = (r + ((g2r * g) >> 5)) & 0xff;
+                        let r_signed = (r as u8) as i8 as i32;
+                        b = (b + ((g2b * g) >> 5) + ((r2b * r_signed) >> 5)) & 0xff;
+                        pixels[y * w + x] = a | ((r as u32) << 16) | (p & 0x0000_ff00) | (b as u32);
+                    }
+                }
+            }
+            Transform::Predictor { bits, data } => {
+                let tw = sub_size(cur_w, *bits) as usize;
+                let w = cur_w as usize;
+                let h = height as usize;
+                pixels[0] = add_pixels(pixels[0], 0xff00_0000);
+                for x in 1..w {
+                    pixels[x] = add_pixels(pixels[x], pixels[x - 1]);
+                }
+                for y in 1..h {
+                    pixels[y * w] = add_pixels(pixels[y * w], pixels[(y - 1) * w]);
+                    for x in 1..w {
+                        let mode = (data[(y >> *bits) * tw + (x >> *bits)] >> 8) & 0xff;
+                        let l = pixels[y * w + x - 1];
+                        let top = pixels[(y - 1) * w + x];
+                        let tl = pixels[(y - 1) * w + x - 1];
+                        let tr = if x + 1 < w {
+                            pixels[(y - 1) * w + x + 1]
+                        } else {
+                            pixels[y * w]
+                        };
+                        let pred = match mode {
+                            0 => 0xff00_0000,
+                            1 => l,
+                            2 => top,
+                            3 => tr,
+                            4 => tl,
+                            5 => avg2(avg2(l, tr), top),
+                            6 => avg2(l, tl),
+                            7 => avg2(l, top),
+                            8 => avg2(tl, top),
+                            9 => avg2(top, tr),
+                            10 => avg2(avg2(l, tl), avg2(top, tr)),
+                            11 => select_pred(l, top, tl),
+                            12 => clamp_add_sub_full(l, top, tl),
+                            13 => clamp_add_sub_half(avg2(l, top), tl),
+                            _ => 0xff00_0000,
+                        };
+                        pixels[y * w + x] = add_pixels(pixels[y * w + x], pred);
+                    }
+                }
+            }
+            Transform::ColorIndexing {
+                palette,
+                width_bits,
+            } => {
+                let old_w = cur_w as usize;
+                let new_w = width as usize;
+                let h = height as usize;
+                let bits_per_px = 8u32 >> *width_bits;
+                let mask = (1u32 << bits_per_px) - 1;
+                let px_per_unit = 1usize << *width_bits;
+                let mut expanded = vec![0u32; new_w * h];
+                for y in 0..h {
+                    for x in 0..new_w {
+                        let packed = (pixels[y * old_w + (x >> *width_bits)] >> 8) & 0xff;
+                        let shift = ((x & (px_per_unit - 1)) as u32) * bits_per_px;
+                        let idx = ((packed >> shift) & mask) as usize;
+                        expanded[y * new_w + x] =
+                            if idx < palette.len() { palette[idx] } else { 0 };
+                    }
+                }
+                pixels = expanded;
+                cur_w = width;
+            }
+        }
+    }
+
+    Ok(pixels)
+}
+
+#[inline]
+fn add_pixels(a: u32, b: u32) -> u32 {
+    let aa = (((a >> 24) & 0xff) + ((b >> 24) & 0xff)) & 0xff;
+    let rr = (((a >> 16) & 0xff) + ((b >> 16) & 0xff)) & 0xff;
+    let gg = (((a >> 8) & 0xff) + ((b >> 8) & 0xff)) & 0xff;
+    let bb = ((a & 0xff) + (b & 0xff)) & 0xff;
+    (aa << 24) | (rr << 16) | (gg << 8) | bb
+}
+
+#[inline]
+fn avg2(a: u32, b: u32) -> u32 {
+    ((((a ^ b) & 0xfefe_fefe) >> 1) + (a & b))
+}
+
+#[inline]
+fn select_pred(l: u32, t: u32, tl: u32) -> u32 {
+    let mut pl = 0i32;
+    let mut pt = 0i32;
+    for shift in [0u32, 8, 16, 24].iter() {
+        let lv = ((l >> shift) & 0xff) as i32;
+        let tv = ((t >> shift) & 0xff) as i32;
+        let tlv = ((tl >> shift) & 0xff) as i32;
+        let p = lv + tv - tlv;
+        pl += (p - lv).abs();
+        pt += (p - tv).abs();
+    }
+    if pl < pt { l } else { t }
+}
+
+#[inline]
+fn clamp_add_sub_full(a: u32, b: u32, c: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16, 24].iter() {
+        let av = ((a >> shift) & 0xff) as i32;
+        let bv = ((b >> shift) & 0xff) as i32;
+        let cv = ((c >> shift) & 0xff) as i32;
+        let v = (av + bv - cv).clamp(0, 255) as u32;
+        out |= v << shift;
+    }
+    out
+}
+
+#[inline]
+fn clamp_add_sub_half(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16, 24].iter() {
+        let av = ((a >> shift) & 0xff) as i32;
+        let bv = ((b >> shift) & 0xff) as i32;
+        let v = (av + (av - bv) / 2).clamp(0, 255) as u32;
+        out |= v << shift;
+    }
+    out
+}
+
+/// Decodes a lossless WebP (`VP8L`) byte stream into an RGBA8 [`Image`].
+pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err(ImageError::Decoding(
+            "invalid WebP RIFF signature".to_string(),
+        ));
+    }
+    let mut pos = 12usize;
+    let mut vp8l_payload: Option<&[u8]> = None;
+    let mut has_lossy_vp8 = false;
+
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_sz = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if pos + chunk_sz > bytes.len() {
+            return Err(ImageError::Decoding("truncated WebP chunk".to_string()));
+        }
+        if fourcc == b"VP8L" {
+            vp8l_payload = Some(&bytes[pos..pos + chunk_sz]);
+            break;
+        } else if fourcc == b"VP8 " {
+            has_lossy_vp8 = true;
+        }
+        pos += chunk_sz + (chunk_sz & 1);
+    }
+
+    let payload = match vp8l_payload {
+        Some(p) => p,
+        None => {
+            if has_lossy_vp8 {
+                return Err(ImageError::Unsupported(
+                    "lossy VP8 WebP is not supported; lossless VP8L WebP is supported".to_string(),
+                ));
+            }
+            return Err(ImageError::Decoding(
+                "WebP file contains no VP8L image chunk".to_string(),
+            ));
+        }
+    };
+
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return Err(ImageError::Decoding(
+            "invalid VP8L signature byte".to_string(),
+        ));
+    }
+    let mut br = BitReader::new(&payload[1..]);
+    let width = br.read_bits(14)? + 1;
+    let height = br.read_bits(14)? + 1;
+    let _alpha_used = br.read_bits(1)?;
+    let version = br.read_bits(3)?;
+    if version != 0 {
+        return Err(ImageError::Unsupported(
+            format!(
+            "unsupported VP8L version {}",
+            version
+        ),
+        ));
+    }
+
+    let argb = decode_vp8l_image_stream(&mut br, width, height, true)?;
+    let mut rgba = Vec::with_capacity(argb.len() * 4);
+    for &p in argb.iter() {
+        rgba.push(((p >> 16) & 0xff) as u8);
+        rgba.push(((p >> 8) & 0xff) as u8);
+        rgba.push((p & 0xff) as u8);
+        rgba.push(((p >> 24) & 0xff) as u8);
+    }
+    Image::from_raw(width, height, ColorType::Rgba8, rgba)
+}
+
+/// Writes a fixed 8-bit uniform canonical Huffman table (every symbol 0..256 has 8-bit length)
+/// or a 1-symbol simple code if all occurrences share a single value.
+fn write_channel_huffman(bw: &mut BitWriter, unique_val: Option<u8>) {
+    if let Some(v) = unique_val {
+        // Simple code, 1 symbol, 8-bit symbol
+        bw.write_bits(1, 1); // simple = 1
+        bw.write_bits(0, 1); // num_symbols - 1 = 0
+        bw.write_bits(1, 1); // is_first_8bits = 1
+        bw.write_bits(v as u32, 8);
+        return;
+    }
+    // Normal code: code-length tree with single symbol `8` (using 19 code lengths with only
+    // symbol 8 having length 1? Wait: single non-zero symbol in cl_tree has code length 0 bits,
+    // so every symbol 0..256 decodes to code_length 8 with 0 extra bits!).
+    // Write normal header: simple = 0
+    bw.write_bits(0, 1);
+    // CODE_LENGTH_ORDER indices: symbol 8 is at index 11 -> need num_code_lengths = 12 (val = 8)
+    bw.write_bits(8, 4); // num_code_lengths = 8 + 4 = 12
+    for i in 0..12usize {
+        if CODE_LENGTH_ORDER[i] == 8 {
+            bw.write_bits(1, 3);
+        } else {
+            bw.write_bits(0, 3);
+        }
+    }
+    // use_max_symbol = 1, specify max_symbol = 256 -> (256 - 2) = 254 fits in 8 bits (len_nbits=8
+    // -> bits=3)
+    bw.write_bits(1, 1); // use_max_symbol = 1
+    bw.write_bits(3, 3); // len_nbits = 2 + 2*3 = 8
+    bw.write_bits(254, 8); // max_symbol = 254 + 2 = 256
+    // Since cl_tree has only 1 symbol (8), reading 256 symbols consumes 0 bits!
+}
+
+#[inline]
+fn reverse_bits8(mut b: u8) -> u32 {
+    b = ((b & 0xf0) >> 4) | ((b & 0x0f) << 4);
+    b = ((b & 0xcc) >> 2) | ((b & 0x33) << 2);
+    b = ((b & 0xaa) >> 1) | ((b & 0x55) << 1);
+    b as u32
+}
+
+/// Encodes `img` into a standards-compliant lossless WebP (`VP8L` / RFC 9649) byte stream.
+pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(ImageError::Encoding(
+            "WebP dimensions must be in 1..=16384".to_string(),
+        ));
+    }
+
+    let mut const_r: Option<u8> = None;
+    let mut const_g: Option<u8> = None;
+    let mut const_b: Option<u8> = None;
+    let mut const_a: Option<u8> = None;
+    let mut all_r = true;
+    let mut all_g = true;
+    let mut all_b = true;
+    let mut all_a = true;
+    let mut alpha_used = false;
+
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b, a] = img.get_pixel_rgba(x, y);
+            if a != 255 {
+                alpha_used = true;
+            }
+            match const_r {
+                None => const_r = Some(r),
+                Some(v) if v != r => all_r = false,
+                _ => {}
+            }
+            match const_g {
+                None => const_g = Some(g),
+                Some(v) if v != g => all_g = false,
+                _ => {}
+            }
+            match const_b {
+                None => const_b = Some(b),
+                Some(v) if v != b => all_b = false,
+                _ => {}
+            }
+            match const_a {
+                None => const_a = Some(a),
+                Some(v) if v != a => all_a = false,
+                _ => {}
+            }
+        }
+    }
+
+    let ur = if all_r { const_r } else { None };
+    let ug = if all_g { const_g } else { None };
+    let ub = if all_b { const_b } else { None };
+    let ua = if all_a { const_a } else { None };
+
+    let mut bw = BitWriter::new();
+    bw.write_bits(w - 1, 14);
+    bw.write_bits(h - 1, 14);
+    bw.write_bits(if alpha_used { 1 } else { 0 }, 1);
+    bw.write_bits(0, 3); // version = 0
+    bw.write_bits(0, 1); // no transforms
+    bw.write_bits(0, 1); // no color cache
+    bw.write_bits(0, 1); // no meta-Huffman
+
+    // 5 prefix code trees: Green+Len, Red, Blue, Alpha, Distance
+    write_channel_huffman(&mut bw, ug);
+    write_channel_huffman(&mut bw, ur);
+    write_channel_huffman(&mut bw, ub);
+    write_channel_huffman(&mut bw, ua);
+    // Distance tree (unused): simple 1-symbol tree with symbol 0
+    bw.write_bits(1, 1);
+    bw.write_bits(0, 1);
+    bw.write_bits(0, 1);
+    bw.write_bits(0, 1);
+
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b, a] = img.get_pixel_rgba(x, y);
+            if ug.is_none() {
+                bw.write_bits(reverse_bits8(g), 8);
+            }
+            if ur.is_none() {
+                bw.write_bits(reverse_bits8(r), 8);
+            }
+            if ub.is_none() {
+                bw.write_bits(reverse_bits8(b), 8);
+            }
+            if ua.is_none() {
+                bw.write_bits(reverse_bits8(a), 8);
+            }
+        }
+    }
+
+    let bits = bw.finish();
+    let vp8l_len = 1 + bits.len();
+    let pad = vp8l_len & 1;
+    let riff_size = 4 + 8 + vp8l_len + pad;
+
+    let mut out = Vec::with_capacity(8 + riff_size);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8L");
+    out.extend_from_slice(&(vp8l_len as u32).to_le_bytes());
+    out.push(0x2f);
+    out.extend_from_slice(&bits);
+    if pad == 1 {
+        out.push(0);
+    }
+    Ok(out)
+}

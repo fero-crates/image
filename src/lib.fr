@@ -1,0 +1,193 @@
+//! Pure-Fero image decoding, encoding, pixel manipulation, color conversion,
+//! and resizing library.
+//!
+//! Supported formats:
+//!
+//! * **PNG** ([`png`]): 1/2/4/8/16-bit, grayscale, grayscale+alpha, RGB, RGBA, indexed (`PLTE` +
+//!   `tRNS`), all 5 filters, Adam7 interlacing, and adaptive encoding with CRC-32 validation.
+//! * **JPEG** ([`jpeg`]): baseline (`SOF0`) and progressive (`SOF2`) decoding and baseline
+//!   encoding.
+//! * **HDR** ([`hdr`]): Radiance RGBE floating-point decoding and encoding.
+//! * **OpenEXR** ([`exr`]): scanline `NO_COMPRESSION` / `RLE` / `ZIPS` / `ZIP` decoding and
+//!   encoding (`HALF` `f16` / `FLOAT` `f32` / `UINT`).
+//! * **WebP** ([`webp`]): lossless `VP8L` (RFC 9649) decoding and encoding.
+//! * **QOI** ([`qoi`]): fast lossless RGB/RGBA.
+//! * **BMP** ([`bmp`]): uncompressed 24-bit RGB and 32-bit BGRA.
+//! * **TGA** ([`tga`]): uncompressed and RLE 8/24/32-bit.
+//! * **PPM / PGM** ([`ppm`]): binary Netpbm `P5` and `P6`.
+//!
+//! # Examples
+//!
+//! ```
+//! use image::{ColorType, FilterType, Image, ImageFormat};
+//!
+//! let mut img = Image::new(16, 16, ColorType::Rgba8);
+//! img.put_pixel_rgba(4, 5, [255, 128, 0, 255]);
+//! let png = img.encode(ImageFormat::Png).unwrap();
+//! let decoded = image::load_from_memory(&png).unwrap();
+//! assert_eq!(decoded.get_pixel_rgba(4, 5), [255, 128, 0, 255]);
+//! let half = decoded.resize(8, 8, FilterType::Triangle);
+//! assert_eq!(half.dimensions(), (8, 8));
+//! ```
+
+#![deny(missing_docs)]
+
+mod buffer;
+mod color;
+mod error;
+
+pub mod bmp;
+pub mod exr;
+pub mod hdr;
+pub mod jpeg;
+pub mod png;
+pub mod ppm;
+pub mod qoi;
+pub mod tga;
+pub mod webp;
+
+use std::path::Path;
+
+pub use buffer::{FilterType, Image};
+pub use color::{Color, ColorType, linear_to_srgb_channel, rgb_to_luma8, srgb_to_linear_channel};
+pub use error::{ImageError, ImageResult};
+pub use exr::ExrImage;
+pub use hdr::HdrImage;
+
+/// Image file formats supported by this crate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ImageFormat {
+    /// Portable Network Graphics (`.png`).
+    Png,
+    /// Quite OK Image Format (`.qoi`).
+    Qoi,
+    /// Windows Bitmap (`.bmp`).
+    Bmp,
+    /// Truevision TGA (`.tga`).
+    Tga,
+    /// Binary Netpbm PPM/PGM (`.ppm`, `.pgm`, `.pnm`).
+    Ppm,
+    /// Baseline JPEG (`.jpg`, `.jpeg`).
+    Jpeg,
+    /// Radiance RGBE High Dynamic Range (`.hdr`).
+    Hdr,
+    /// OpenEXR High Dynamic Range (`.exr`).
+    Exr,
+    /// WebP lossless image format (`.webp`).
+    WebP,
+}
+
+impl ImageFormat {
+    /// Guesses the image format from magic bytes at the start of `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<ImageFormat> {
+        if bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+            return Some(ImageFormat::Png);
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+            return Some(ImageFormat::Jpeg);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Some(ImageFormat::WebP);
+        }
+        if bytes.len() >= 4 && bytes[0..4] == [0x76, 0x2f, 0x31, 0x01] {
+            return Some(ImageFormat::Exr);
+        }
+        if bytes.len() >= 4 && &bytes[0..4] == b"qoif" {
+            return Some(ImageFormat::Qoi);
+        }
+        if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+            return Some(ImageFormat::Bmp);
+        }
+        if bytes.len() >= 2 && (&bytes[0..2] == b"P5" || &bytes[0..2] == b"P6") {
+            return Some(ImageFormat::Ppm);
+        }
+        if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+            return Some(ImageFormat::Hdr);
+        }
+        None
+    }
+
+    /// Infers the image format from a file extension (case-insensitive, without leading dot).
+    pub fn from_extension(ext: &str) -> Option<ImageFormat> {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => Some(ImageFormat::Png),
+            "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+            "webp" => Some(ImageFormat::WebP),
+            "exr" => Some(ImageFormat::Exr),
+            "qoi" => Some(ImageFormat::Qoi),
+            "bmp" => Some(ImageFormat::Bmp),
+            "tga" => Some(ImageFormat::Tga),
+            "ppm" | "pgm" | "pnm" => Some(ImageFormat::Ppm),
+            "hdr" => Some(ImageFormat::Hdr),
+            _ => None,
+        }
+    }
+
+    /// Infers the image format from the extension of `path`.
+    pub fn from_path<P: AsRef<Path>>(path: P) -> Option<ImageFormat> {
+        let ext = path.as_ref().extension()?.to_str()?;
+        ImageFormat::from_extension(ext)
+    }
+}
+
+/// Guesses the [`ImageFormat`] of an in-memory image buffer from its magic bytes.
+pub fn guess_format(bytes: &[u8]) -> ImageResult<ImageFormat> {
+    ImageFormat::from_bytes(bytes).ok_or_else(|| {
+        ImageError::Unsupported("could not detect image format from bytes".to_string())
+    })
+}
+
+/// Decodes an image from `bytes`, automatically detecting the format from magic bytes.
+pub fn load_from_memory(bytes: &[u8]) -> ImageResult<Image> {
+    let format = guess_format(bytes)?;
+    load_from_memory_with_format(bytes, format)
+}
+
+/// Decodes an image from `bytes` using an explicit [`ImageFormat`].
+pub fn load_from_memory_with_format(bytes: &[u8], format: ImageFormat) -> ImageResult<Image> {
+    match format {
+        ImageFormat::Png => png::decode(bytes),
+        ImageFormat::Qoi => qoi::decode(bytes),
+        ImageFormat::Bmp => bmp::decode(bytes),
+        ImageFormat::Tga => tga::decode(bytes),
+        ImageFormat::Ppm => ppm::decode(bytes),
+        ImageFormat::Jpeg => jpeg::decode(bytes),
+        ImageFormat::Hdr => hdr::decode(bytes),
+        ImageFormat::Exr => exr::decode(bytes),
+        ImageFormat::WebP => webp::decode(bytes),
+    }
+}
+
+/// Reads and decodes an image from `path`, detecting the format by magic bytes
+/// (falling back to the file extension for headerless formats like TGA).
+pub fn open<P: AsRef<Path>>(path: P) -> ImageResult<Image> {
+    let p = path.as_ref();
+    let bytes = std::fs::read(p)?;
+    if let Some(fmt) = ImageFormat::from_bytes(&bytes) {
+        return load_from_memory_with_format(&bytes, fmt);
+    }
+    if let Some(fmt) = ImageFormat::from_path(p) {
+        return load_from_memory_with_format(&bytes, fmt);
+    }
+    Err(ImageError::Unsupported(
+        format!(
+        "could not detect image format for '{}'",
+        p.display()
+    ),
+    ))
+}
+
+/// Encodes `img` into bytes using `format`.
+pub fn encode_image(img: &Image, format: ImageFormat) -> ImageResult<Vec<u8>> {
+    match format {
+        ImageFormat::Png => png::encode(img),
+        ImageFormat::Qoi => qoi::encode(img),
+        ImageFormat::Bmp => bmp::encode(img),
+        ImageFormat::Tga => tga::encode(img),
+        ImageFormat::Ppm => ppm::encode(img),
+        ImageFormat::Jpeg => jpeg::encode(img),
+        ImageFormat::Hdr => hdr::encode(img),
+        ImageFormat::Exr => exr::encode(img),
+        ImageFormat::WebP => webp::encode(img),
+    }
+}

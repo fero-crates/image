@@ -1,0 +1,242 @@
+//! Pixel formats and floating-point RGBA color with sRGB <-> linear conversion.
+
+/// Pixel channel layout stored in an [`crate::Image`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ColorType {
+    /// 8-bit grayscale (1 byte per pixel).
+    L8,
+    /// 8-bit grayscale with alpha (2 bytes per pixel).
+    La8,
+    /// 8-bit RGB (3 bytes per pixel).
+    Rgb8,
+    /// 8-bit RGBA (4 bytes per pixel).
+    Rgba8,
+}
+
+impl ColorType {
+    /// Number of channels per pixel (`1`, `2`, `3`, or `4`).
+    #[inline]
+    pub const fn channels(self) -> usize {
+        match self {
+            ColorType::L8 => 1,
+            ColorType::La8 => 2,
+            ColorType::Rgb8 => 3,
+            ColorType::Rgba8 => 4,
+        }
+    }
+
+    /// Number of bytes per pixel.
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        self.channels()
+    }
+
+    /// Returns `true` if this pixel format includes an alpha channel.
+    #[inline]
+    pub const fn has_alpha(self) -> bool {
+        matches!(self, ColorType::La8 | ColorType::Rgba8)
+    }
+}
+
+/// Converts a single sRGB channel in `[0, 1]` to linear light (IEC 61966-2-1).
+#[inline]
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts a single linear light channel in `[0, 1]` to sRGB (IEC 61966-2-1).
+#[inline]
+pub fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// A 4-channel floating-point RGBA color (`#[repr(C)]`, 16 bytes).
+///
+/// # Examples
+///
+/// ```
+/// use image::Color;
+///
+/// let c = Color::from_hex_rgb(0xff8000);
+/// assert_eq!(c.to_rgba8(), [255, 128, 0, 255]);
+/// let roundtrip = c.srgb_to_linear().linear_to_srgb();
+/// assert!((roundtrip.g - c.g).abs() < 1e-4);
+/// ```
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
+pub struct Color {
+    /// Red channel in `[0.0, 1.0]`.
+    pub r: f32,
+    /// Green channel in `[0.0, 1.0]`.
+    pub g: f32,
+    /// Blue channel in `[0.0, 1.0]`.
+    pub b: f32,
+    /// Alpha channel in `[0.0, 1.0]`.
+    pub a: f32,
+}
+
+impl Color {
+    /// Fully transparent black `(0, 0, 0, 0)`.
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    /// Opaque black `(0, 0, 0, 1)`.
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque white `(1, 1, 1, 1)`.
+    pub const WHITE: Color = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    /// Opaque red `(1, 0, 0, 1)`.
+    pub const RED: Color = Color {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque green `(0, 1, 0, 1)`.
+    pub const GREEN: Color = Color {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque blue `(0, 0, 1, 1)`.
+    pub const BLUE: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+
+    /// Creates a color from floating-point `(r, g, b, a)`.
+    #[inline]
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
+
+    /// Creates an opaque color from floating-point `(r, g, b)`.
+    #[inline]
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Color {
+        Color { r, g, b, a: 1.0 }
+    }
+
+    /// Creates a color from 8-bit `(r, g, b, a)` channels.
+    #[inline]
+    pub fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a as f32 / 255.0,
+        }
+    }
+
+    /// Creates an opaque color from a packed `0xRRGGBB` hex integer.
+    #[inline]
+    pub fn from_hex_rgb(hex: u32) -> Color {
+        Color::from_rgba8(
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+            (hex & 0xff) as u8,
+            255,
+        )
+    }
+
+    /// Creates a color from a packed `0xRRGGBBAA` hex integer.
+    #[inline]
+    pub fn from_hex_rgba(hex: u32) -> Color {
+        Color::from_rgba8(
+            ((hex >> 24) & 0xff) as u8,
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+            (hex & 0xff) as u8,
+        )
+    }
+
+    /// Quantizes `[r, g, b, a]` to 8-bit unsigned channels `[0, 255]`.
+    #[inline]
+    pub fn to_rgba8(self) -> [u8; 4] {
+        [
+            (self.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (self.g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (self.b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (self.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        ]
+    }
+
+    /// Converts RGB channels from sRGB to linear light, preserving alpha.
+    #[inline]
+    pub fn srgb_to_linear(self) -> Color {
+        Color {
+            r: srgb_to_linear_channel(self.r),
+            g: srgb_to_linear_channel(self.g),
+            b: srgb_to_linear_channel(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Converts RGB channels from linear light to sRGB, preserving alpha.
+    #[inline]
+    pub fn linear_to_srgb(self) -> Color {
+        Color {
+            r: linear_to_srgb_channel(self.r),
+            g: linear_to_srgb_channel(self.g),
+            b: linear_to_srgb_channel(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Multiplies RGB channels by alpha.
+    #[inline]
+    pub fn premultiply(self) -> Color {
+        Color {
+            r: self.r * self.a,
+            g: self.g * self.a,
+            b: self.b * self.a,
+            a: self.a,
+        }
+    }
+
+    /// Linearly interpolates between `self` and `rhs` by `t`.
+    #[inline]
+    pub fn lerp(self, rhs: Color, t: f32) -> Color {
+        Color {
+            r: self.r + (rhs.r - self.r) * t,
+            g: self.g + (rhs.g - self.g) * t,
+            b: self.b + (rhs.b - self.b) * t,
+            a: self.a + (rhs.a - self.a) * t,
+        }
+    }
+
+    /// Converts this color into `[r, g, b, a]`.
+    #[inline]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+}
+
+/// Computes Rec.709 perceptual luma from 8-bit RGB.
+#[inline]
+pub fn rgb_to_luma8(r: u8, g: u8, b: u8) -> u8 {
+    ((2126u32 * r as u32 + 7152u32 * g as u32 + 722u32 * b as u32 + 5000) / 10000) as u8
+}

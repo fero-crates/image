@@ -1,0 +1,649 @@
+//! PNG (RFC 2083) decoder and encoder built on `compress` (zlib) and `crc32`.
+
+use std::io::{Read, Write};
+
+use compress::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use crc32::Hasher as Crc32;
+
+use crate::{
+    buffer::Image,
+    color::ColorType,
+    error::{ImageError, ImageResult},
+};
+
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+#[inline]
+fn be_u16(b: &[u8], off: usize) -> u16 {
+    ((b[off] as u16) << 8) | (b[off + 1] as u16)
+}
+
+#[inline]
+fn be_u32(b: &[u8], off: usize) -> u32 {
+    ((b[off] as u32) << 24)
+        | ((b[off + 1] as u32) << 16)
+        | ((b[off + 2] as u32) << 8)
+        | (b[off + 3] as u32)
+}
+
+#[inline]
+fn put_be32(out: &mut Vec<u8>, v: u32) {
+    out.push((v >> 24) as u8);
+    out.push((v >> 16) as u8);
+    out.push((v >> 8) as u8);
+    out.push(v as u8);
+}
+
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn unfilter_row(
+    filter: u8,
+    raw: &[u8],
+    prev: &[u8],
+    bpp: usize,
+    out: &mut [u8],
+) -> ImageResult<()> {
+    let n = raw.len();
+    match filter {
+        0 => {
+            out[..n].copy_from_slice(raw);
+        }
+        1 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[i - bpp] } else { 0 };
+                out[i] = raw[i].wrapping_add(left);
+            }
+        }
+        2 => {
+            for i in 0..n {
+                out[i] = raw[i].wrapping_add(prev[i]);
+            }
+        }
+        3 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[i - bpp] as u16 } else { 0 };
+                let up = prev[i] as u16;
+                out[i] = raw[i].wrapping_add(((left + up) >> 1) as u8);
+            }
+        }
+        4 => {
+            for i in 0..n {
+                let left = if i >= bpp { out[i - bpp] } else { 0 };
+                let up = prev[i];
+                let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+                out[i] = raw[i].wrapping_add(paeth(left, up, up_left));
+            }
+        }
+        _ => {
+            return Err(ImageError::Decoding(
+                format!("invalid PNG filter type {}", filter),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn scale_sub_byte(v: u8, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => {
+            if v != 0 {
+                255
+            } else {
+                0
+            }
+        }
+        2 => v * 85,
+        4 => v * 17,
+        _ => v,
+    }
+}
+
+fn extract_sample(row: &[u8], sample_idx: usize, bit_depth: u8) -> u16 {
+    match bit_depth {
+        16 => be_u16(row, sample_idx * 2),
+        8 => row[sample_idx] as u16,
+        4 => {
+            let b = row[sample_idx / 2];
+            if sample_idx % 2 == 0 {
+                ((b >> 4) & 0x0f) as u16
+            } else {
+                (b & 0x0f) as u16
+            }
+        }
+        2 => {
+            let b = row[sample_idx / 4];
+            let shift = 6 - 2 * (sample_idx % 4);
+            ((b >> shift) & 0x03) as u16
+        }
+        1 => {
+            let b = row[sample_idx / 8];
+            let shift = 7 - (sample_idx % 8);
+            ((b >> shift) & 0x01) as u16
+        }
+        _ => 0,
+    }
+}
+
+struct PngMeta {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    palette: Vec<u8>,
+    trns: Vec<u8>,
+}
+
+impl PngMeta {
+    fn samples_per_pixel(&self) -> usize {
+        match self.color_type {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 0,
+        }
+    }
+
+    fn output_color(&self) -> ColorType {
+        match self.color_type {
+            0 => {
+                if self.trns.len() >= 2 {
+                    ColorType::La8
+                } else {
+                    ColorType::L8
+                }
+            }
+            2 => {
+                if self.trns.len() >= 6 {
+                    ColorType::Rgba8
+                } else {
+                    ColorType::Rgb8
+                }
+            }
+            3 => {
+                if !self.trns.is_empty() {
+                    ColorType::Rgba8
+                } else {
+                    ColorType::Rgb8
+                }
+            }
+            4 => ColorType::La8,
+            _ => ColorType::Rgba8,
+        }
+    }
+
+    fn write_pixel(
+        &self,
+        row: &[u8],
+        px: usize,
+        dst: &mut [u8],
+        dst_off: usize,
+    ) -> ImageResult<()> {
+        let bd = self.bit_depth;
+        match self.color_type {
+            0 => {
+                let raw = extract_sample(row, px, bd);
+                let g = if bd == 16 {
+                    (raw >> 8) as u8
+                } else {
+                    scale_sub_byte(raw as u8, bd)
+                };
+                dst[dst_off] = g;
+                if self.trns.len() >= 2 {
+                    let key = be_u16(&self.trns, 0);
+                    dst[dst_off + 1] = if raw == key { 0 } else { 255 };
+                }
+            }
+            2 => {
+                let r_raw = extract_sample(row, px * 3, bd);
+                let g_raw = extract_sample(row, px * 3 + 1, bd);
+                let b_raw = extract_sample(row, px * 3 + 2, bd);
+                let r = if bd == 16 {
+                    (r_raw >> 8) as u8
+                } else {
+                    r_raw as u8
+                };
+                let g = if bd == 16 {
+                    (g_raw >> 8) as u8
+                } else {
+                    g_raw as u8
+                };
+                let b = if bd == 16 {
+                    (b_raw >> 8) as u8
+                } else {
+                    b_raw as u8
+                };
+                dst[dst_off] = r;
+                dst[dst_off + 1] = g;
+                dst[dst_off + 2] = b;
+                if self.trns.len() >= 6 {
+                    let kr = be_u16(&self.trns, 0);
+                    let kg = be_u16(&self.trns, 2);
+                    let kb = be_u16(&self.trns, 4);
+                    dst[dst_off + 3] = if r_raw == kr && g_raw == kg && b_raw == kb {
+                        0
+                    } else {
+                        255
+                    };
+                }
+            }
+            3 => {
+                let idx = extract_sample(row, px, bd) as usize;
+                if idx * 3 + 2 >= self.palette.len() {
+                    return Err(ImageError::Decoding(
+                        "PNG palette index out of range".to_string(),
+                    ));
+                }
+                dst[dst_off] = self.palette[idx * 3];
+                dst[dst_off + 1] = self.palette[idx * 3 + 1];
+                dst[dst_off + 2] = self.palette[idx * 3 + 2];
+                if !self.trns.is_empty() {
+                    dst[dst_off + 3] = if idx < self.trns.len() {
+                        self.trns[idx]
+                    } else {
+                        255
+                    };
+                }
+            }
+            4 => {
+                let g_raw = extract_sample(row, px * 2, bd);
+                let a_raw = extract_sample(row, px * 2 + 1, bd);
+                dst[dst_off] = if bd == 16 {
+                    (g_raw >> 8) as u8
+                } else {
+                    g_raw as u8
+                };
+                dst[dst_off + 1] = if bd == 16 {
+                    (a_raw >> 8) as u8
+                } else {
+                    a_raw as u8
+                };
+            }
+            6 => {
+                let r_raw = extract_sample(row, px * 4, bd);
+                let g_raw = extract_sample(row, px * 4 + 1, bd);
+                let b_raw = extract_sample(row, px * 4 + 2, bd);
+                let a_raw = extract_sample(row, px * 4 + 3, bd);
+                dst[dst_off] = if bd == 16 {
+                    (r_raw >> 8) as u8
+                } else {
+                    r_raw as u8
+                };
+                dst[dst_off + 1] = if bd == 16 {
+                    (g_raw >> 8) as u8
+                } else {
+                    g_raw as u8
+                };
+                dst[dst_off + 2] = if bd == 16 {
+                    (b_raw >> 8) as u8
+                } else {
+                    b_raw as u8
+                };
+                dst[dst_off + 3] = if bd == 16 {
+                    (a_raw >> 8) as u8
+                } else {
+                    a_raw as u8
+                };
+            }
+            _ => {
+                return Err(ImageError::Unsupported(
+                    format!("PNG color type {}", self.color_type),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a PNG byte slice into an [`Image`].
+///
+/// Supports grayscale, grayscale+alpha, RGB, RGBA, indexed (`PLTE` + `tRNS`),
+/// bit depths 1/2/4/8/16, all 5 scanline filters, and Adam7 interlacing.
+pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
+    if bytes.len() < 8 || bytes[..8] != PNG_SIG {
+        return Err(ImageError::Decoding("invalid PNG signature".to_string()));
+    }
+    let mut pos = 8usize;
+    let mut ihdr_seen = false;
+    let mut iend_seen = false;
+    let mut meta = PngMeta {
+        width: 0,
+        height: 0,
+        bit_depth: 0,
+        color_type: 0,
+        interlace: 0,
+        palette: Vec::new(),
+        trns: Vec::new(),
+    };
+    let mut idat: Vec<u8> = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = be_u32(bytes, pos) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        if pos + 12 + len > bytes.len() {
+            return Err(ImageError::Decoding("truncated PNG chunk".to_string()));
+        }
+        let data = &bytes[pos + 8..pos + 8 + len];
+        let want_crc = be_u32(bytes, pos + 8 + len);
+        let mut crc = Crc32::new();
+        crc.update(ctype);
+        crc.update(data);
+        if crc.finalize() != want_crc {
+            return Err(ImageError::Decoding("PNG chunk CRC mismatch".to_string()));
+        }
+        pos += 12 + len;
+
+        if ctype == b"IHDR" {
+            if len != 13 {
+                return Err(ImageError::Decoding(
+                    "invalid IHDR chunk length".to_string(),
+                ));
+            }
+            meta.width = be_u32(data, 0);
+            meta.height = be_u32(data, 4);
+            meta.bit_depth = data[8];
+            meta.color_type = data[9];
+            let compression = data[10];
+            let filter_method = data[11];
+            meta.interlace = data[12];
+            if meta.width == 0 || meta.height == 0 {
+                return Err(ImageError::Decoding(
+                    "PNG has zero width or height".to_string(),
+                ));
+            }
+            if compression != 0 || filter_method != 0 {
+                return Err(ImageError::Unsupported(
+                    "unsupported PNG compression/filter method".to_string(),
+                ));
+            }
+            if meta.interlace > 1 {
+                return Err(ImageError::Unsupported(
+                    "unsupported PNG interlace method".to_string(),
+                ));
+            }
+            let valid_bd = match meta.color_type {
+                0 => matches!(meta.bit_depth, 1 | 2 | 4 | 8 | 16),
+                2 | 4 | 6 => matches!(meta.bit_depth, 8 | 16),
+                3 => matches!(meta.bit_depth, 1 | 2 | 4 | 8),
+                _ => false,
+            };
+            if !valid_bd {
+                return Err(ImageError::Decoding(
+                    format!(
+                    "invalid PNG color_type={} bit_depth={}",
+                    meta.color_type, meta.bit_depth
+                ),
+                ));
+            }
+            ihdr_seen = true;
+        } else if ctype == b"PLTE" {
+            if len % 3 != 0 || len == 0 || len > 768 {
+                return Err(ImageError::Decoding("invalid PLTE chunk".to_string()));
+            }
+            meta.palette.extend_from_slice(data);
+        } else if ctype == b"tRNS" {
+            meta.trns.extend_from_slice(data);
+        } else if ctype == b"IDAT" {
+            idat.extend_from_slice(data);
+        } else if ctype == b"IEND" {
+            iend_seen = true;
+            break;
+        }
+    }
+
+    if !ihdr_seen || !iend_seen {
+        return Err(ImageError::Decoding(
+            "PNG missing IHDR or IEND chunk".to_string(),
+        ));
+    }
+    if meta.color_type == 3 && meta.palette.is_empty() {
+        return Err(ImageError::Decoding(
+            "indexed PNG missing PLTE chunk".to_string(),
+        ));
+    }
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut dec = ZlibDecoder::new(idat.as_slice());
+    dec.read_to_end(&mut raw)
+        .map_err(|e| ImageError::Decoding(format!("PNG zlib error: {}", e)))?;
+
+    let samples = meta.samples_per_pixel();
+    let filter_bpp = ((samples * meta.bit_depth as usize) + 7) / 8;
+    let out_color = meta.output_color();
+    let out_bpp = out_color.bytes_per_pixel();
+    let out_len = (meta.width as usize)
+        .checked_mul(meta.height as usize)
+        .and_then(|n| n.checked_mul(out_bpp))
+        .ok_or_else(|| ImageError::Decoding("PNG dimensions overflow".to_string()))?;
+    let mut out = vec![0u8; out_len];
+
+    if meta.interlace == 0 {
+        let row_bytes = (meta.width as usize * samples * meta.bit_depth as usize + 7) / 8;
+        let expected = meta.height as usize * (1 + row_bytes);
+        if raw.len() < expected {
+            return Err(ImageError::Decoding(
+                "truncated PNG scanline data".to_string(),
+            ));
+        }
+        let mut prev = vec![0u8; row_bytes];
+        let mut cur = vec![0u8; row_bytes];
+        let mut rpos = 0usize;
+        for y in 0..meta.height as usize {
+            let ftype = raw[rpos];
+            rpos += 1;
+            unfilter_row(
+                ftype,
+                &raw[rpos..rpos + row_bytes],
+                &prev,
+                filter_bpp,
+                &mut cur,
+            )?;
+            rpos += row_bytes;
+            let row_dst = y * meta.width as usize * out_bpp;
+            for x in 0..meta.width as usize {
+                meta.write_pixel(&cur, x, &mut out, row_dst + x * out_bpp)?;
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+    } else {
+        // Adam7 interlacing passes: (x_start, y_start, x_step, y_step)
+        let passes: [(usize, usize, usize, usize); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let w = meta.width as usize;
+        let h = meta.height as usize;
+        let mut rpos = 0usize;
+        for &(x0, y0, dx, dy) in passes.iter() {
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let pw = (w - x0 + dx - 1) / dx;
+            let ph = (h - y0 + dy - 1) / dy;
+            let row_bytes = (pw * samples * meta.bit_depth as usize + 7) / 8;
+            if rpos + ph * (1 + row_bytes) > raw.len() {
+                return Err(ImageError::Decoding(
+                    "truncated Adam7 PNG scanline data".to_string(),
+                ));
+            }
+            let mut prev = vec![0u8; row_bytes];
+            let mut cur = vec![0u8; row_bytes];
+            for py in 0..ph {
+                let ftype = raw[rpos];
+                rpos += 1;
+                unfilter_row(
+                    ftype,
+                    &raw[rpos..rpos + row_bytes],
+                    &prev,
+                    filter_bpp,
+                    &mut cur,
+                )?;
+                rpos += row_bytes;
+                let y = y0 + py * dy;
+                for px in 0..pw {
+                    let x = x0 + px * dx;
+                    let dst_off = (y * w + x) * out_bpp;
+                    meta.write_pixel(&cur, px, &mut out, dst_off)?;
+                }
+                std::mem::swap(&mut prev, &mut cur);
+            }
+        }
+    }
+
+    Image::from_raw(meta.width, meta.height, out_color, out)
+}
+
+fn write_chunk(out: &mut Vec<u8>, ctype: &[u8], data: &[u8]) {
+    put_be32(out, data.len() as u32);
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(data);
+    let mut crc = Crc32::new();
+    crc.update(ctype);
+    crc.update(data);
+    put_be32(out, crc.finalize());
+}
+
+fn filter_score(buf: &[u8]) -> u64 {
+    let mut score = 0u64;
+    for &b in buf.iter() {
+        let s = b as i8;
+        score += (s as i32).abs() as u64;
+    }
+    score
+}
+
+/// Encodes an [`Image`] as a PNG byte vector with adaptive scanline filtering.
+pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
+    if img.width() == 0 || img.height() == 0 {
+        return Err(ImageError::Encoding(
+            "cannot encode zero-sized PNG".to_string(),
+        ));
+    }
+    let color_type: u8 = match img.color() {
+        ColorType::L8 => 0,
+        ColorType::Rgb8 => 2,
+        ColorType::La8 => 4,
+        ColorType::Rgba8 => 6,
+    };
+    let bpp = img.color().bytes_per_pixel();
+    let stride = img.row_stride();
+    let h = img.height() as usize;
+    let src = img.as_bytes();
+
+    let mut filtered = Vec::with_capacity(h * (1 + stride));
+    let mut cand = vec![0u8; stride];
+    let mut best = vec![0u8; stride];
+    let zero_row = vec![0u8; stride];
+
+    for y in 0..h {
+        let row = &src[y * stride..(y + 1) * stride];
+        let prev = if y == 0 {
+            zero_row.as_slice()
+        } else {
+            &src[(y - 1) * stride..y * stride]
+        };
+
+        // Candidate 0: None
+        let mut best_type = 0u8;
+        let mut best_score = filter_score(row);
+        best.copy_from_slice(row);
+
+        // Candidate 1: Sub
+        for i in 0..stride {
+            let left = if i >= bpp { row[i - bpp] } else { 0 };
+            cand[i] = row[i].wrapping_sub(left);
+        }
+        let s1 = filter_score(&cand);
+        if s1 < best_score {
+            best_score = s1;
+            best_type = 1;
+            best.copy_from_slice(&cand);
+        }
+
+        // Candidate 2: Up
+        for i in 0..stride {
+            cand[i] = row[i].wrapping_sub(prev[i]);
+        }
+        let s2 = filter_score(&cand);
+        if s2 < best_score {
+            best_score = s2;
+            best_type = 2;
+            best.copy_from_slice(&cand);
+        }
+
+        // Candidate 3: Average
+        for i in 0..stride {
+            let left = if i >= bpp { row[i - bpp] as u16 } else { 0 };
+            let up = prev[i] as u16;
+            cand[i] = row[i].wrapping_sub(((left + up) >> 1) as u8);
+        }
+        let s3 = filter_score(&cand);
+        if s3 < best_score {
+            best_score = s3;
+            best_type = 3;
+            best.copy_from_slice(&cand);
+        }
+
+        // Candidate 4: Paeth
+        for i in 0..stride {
+            let left = if i >= bpp { row[i - bpp] } else { 0 };
+            let up = prev[i];
+            let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+            cand[i] = row[i].wrapping_sub(paeth(left, up, up_left));
+        }
+        let s4 = filter_score(&cand);
+        if s4 < best_score {
+            best_type = 4;
+            best.copy_from_slice(&cand);
+        }
+
+        filtered.push(best_type);
+        filtered.extend_from_slice(&best);
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&filtered)
+        .map_err(|e| ImageError::Encoding(format!("PNG zlib error: {}", e)))?;
+    let compressed = enc
+        .finish()
+        .map_err(|e| ImageError::Encoding(format!("PNG zlib finish error: {}", e)))?;
+
+    let mut out = Vec::with_capacity(64 + compressed.len());
+    out.extend_from_slice(&PNG_SIG);
+
+    let mut ihdr = Vec::with_capacity(13);
+    put_be32(&mut ihdr, img.width());
+    put_be32(&mut ihdr, img.height());
+    ihdr.push(8);
+    ihdr.push(color_type);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &compressed);
+    write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
