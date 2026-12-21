@@ -36,14 +36,23 @@ mod buffer;
 mod color;
 mod error;
 
+#[cfg(feature = "bmp")]
 pub mod bmp;
+#[cfg(feature = "exr")]
 pub mod exr;
+#[cfg(feature = "hdr")]
 pub mod hdr;
+#[cfg(feature = "jpeg")]
 pub mod jpeg;
+#[cfg(feature = "png")]
 pub mod png;
+#[cfg(feature = "ppm")]
 pub mod ppm;
+#[cfg(feature = "qoi")]
 pub mod qoi;
+#[cfg(feature = "tga")]
 pub mod tga;
+#[cfg(feature = "webp")]
 pub mod webp;
 
 use std::path::Path;
@@ -51,7 +60,9 @@ use std::path::Path;
 pub use buffer::{FilterType, Image};
 pub use color::{Color, ColorType};
 pub use error::{ImageError, ImageResult};
+#[cfg(feature = "exr")]
 pub use exr::ExrImage;
+#[cfg(feature = "hdr")]
 pub use hdr::HdrImage;
 
 /// Image file formats supported by this crate.
@@ -146,15 +157,15 @@ pub fn load_from_memory(bytes: &[u8]) -> ImageResult<Image> {
 /// Decodes an image from `bytes` using an explicit [`ImageFormat`].
 pub fn load_from_memory_with_format(bytes: &[u8], format: ImageFormat) -> ImageResult<Image> {
     match format {
-        ImageFormat::Png => png::decode(bytes),
-        ImageFormat::Qoi => qoi::decode(bytes),
-        ImageFormat::Bmp => bmp::decode(bytes),
-        ImageFormat::Tga => tga::decode(bytes),
-        ImageFormat::Ppm => ppm::decode(bytes),
-        ImageFormat::Jpeg => jpeg::decode(bytes),
-        ImageFormat::Hdr => hdr::decode(bytes),
-        ImageFormat::Exr => exr::decode(bytes),
-        ImageFormat::WebP => webp::decode(bytes),
+        ImageFormat::Png => dispatch_decode_png(bytes),
+        ImageFormat::Qoi => dispatch_decode_qoi(bytes),
+        ImageFormat::Bmp => dispatch_decode_bmp(bytes),
+        ImageFormat::Tga => dispatch_decode_tga(bytes),
+        ImageFormat::Ppm => dispatch_decode_ppm(bytes),
+        ImageFormat::Jpeg => dispatch_decode_jpeg(bytes),
+        ImageFormat::Hdr => dispatch_decode_hdr(bytes),
+        ImageFormat::Exr => dispatch_decode_exr(bytes),
+        ImageFormat::WebP => dispatch_decode_webp(bytes),
     }
 }
 
@@ -180,14 +191,51 @@ pub fn open<P: AsRef<Path>>(path: P) -> ImageResult<Image> {
 /// Encodes `img` into bytes using `format`.
 pub fn encode_image(img: &Image, format: ImageFormat) -> ImageResult<Vec<u8>> {
     match format {
-        ImageFormat::Png => png::encode(img),
-        ImageFormat::Qoi => qoi::encode(img),
-        ImageFormat::Bmp => bmp::encode(img),
-        ImageFormat::Tga => tga::encode(img),
-        ImageFormat::Ppm => ppm::encode(img),
-        ImageFormat::Jpeg => jpeg::encode(img),
-        ImageFormat::Hdr => hdr::encode(img),
-        ImageFormat::Exr => exr::encode(img),
-        ImageFormat::WebP => webp::encode(img),
+        ImageFormat::Png => dispatch_encode_png(img),
+        ImageFormat::Qoi => dispatch_encode_qoi(img),
+        ImageFormat::Bmp => dispatch_encode_bmp(img),
+        ImageFormat::Tga => dispatch_encode_tga(img),
+        ImageFormat::Ppm => dispatch_encode_ppm(img),
+        ImageFormat::Jpeg => dispatch_encode_jpeg(img),
+        ImageFormat::Hdr => dispatch_encode_hdr(img),
+        ImageFormat::Exr => dispatch_encode_exr(img),
+        ImageFormat::WebP => dispatch_encode_webp(img),
     }
 }
+
+macro_rules! codec_dispatch {
+    ($feat:literal, $mod_name:ident, $dec:ident, $enc:ident) => {
+        #[cfg(feature = $feat)]
+        fn $dec(bytes: &[u8]) -> ImageResult<Image> {
+            $mod_name::decode(bytes)
+        }
+        #[cfg(not(feature = $feat))]
+        fn $dec(_bytes: &[u8]) -> ImageResult<Image> {
+            Err(ImageError::Unsupported(format!(
+                "image codec feature '{}' is disabled",
+                $feat
+            )))
+        }
+        #[cfg(feature = $feat)]
+        fn $enc(img: &Image) -> ImageResult<Vec<u8>> {
+            $mod_name::encode(img)
+        }
+        #[cfg(not(feature = $feat))]
+        fn $enc(_img: &Image) -> ImageResult<Vec<u8>> {
+            Err(ImageError::Unsupported(format!(
+                "image codec feature '{}' is disabled",
+                $feat
+            )))
+        }
+    };
+}
+
+codec_dispatch!("png", png, dispatch_decode_png, dispatch_encode_png);
+codec_dispatch!("qoi", qoi, dispatch_decode_qoi, dispatch_encode_qoi);
+codec_dispatch!("bmp", bmp, dispatch_decode_bmp, dispatch_encode_bmp);
+codec_dispatch!("tga", tga, dispatch_decode_tga, dispatch_encode_tga);
+codec_dispatch!("ppm", ppm, dispatch_decode_ppm, dispatch_encode_ppm);
+codec_dispatch!("jpeg", jpeg, dispatch_decode_jpeg, dispatch_encode_jpeg);
+codec_dispatch!("hdr", hdr, dispatch_decode_hdr, dispatch_encode_hdr);
+codec_dispatch!("exr", exr, dispatch_decode_exr, dispatch_encode_exr);
+codec_dispatch!("webp", webp, dispatch_decode_webp, dispatch_encode_webp);

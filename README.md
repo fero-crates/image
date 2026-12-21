@@ -34,3 +34,12 @@ assert_eq!(decoded.dimensions(), (32, 32));
 ## License
 
 MIT
+
+## Feature Flags
+
+All codecs are enabled by default (`default = ["png", "jpeg", "webp", "exr", "hdr", "qoi", "bmp", "tga", "ppm"]`). Disabling `png` and `exr` drops the optional `compress` and `crc32` dependencies completely:
+
+```toml
+[dependencies]
+image = { version = "0.2.1", default-features = false, features = ["qoi", "jpeg", "webp"] }
+```

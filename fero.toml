@@ -1,6 +1,6 @@
 [package]
 name = "image"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure-Fero image decoding, encoding (PNG, JPEG, WebP, OpenEXR, HDR, QOI, BMP, TGA, PPM), color conversion, and resizing"
 license = "MIT"
 repository = "https://github.com/fero-crates/image"
@@ -9,5 +9,20 @@ categories = ["graphics", "encoding"]
 keywords = ["image", "png", "jpeg", "webp", "exr"]
 
 [dependencies]
-compress = "0.1.5"
-crc32 = "0.1.2"
+compress = { version = "0.1.5", optional = true }
+crc32 = { version = "0.1.2", optional = true }
+
+[features]
+default = ["png", "jpeg", "webp", "exr", "hdr", "qoi", "bmp", "tga", "ppm"]
+png = ["dep:compress", "dep:crc32"]
+jpeg = []
+webp = []
+exr = ["dep:compress"]
+hdr = []
+qoi = []
+bmp = []
+tga = []
+ppm = []
+
+[doc]
+all-features = true
