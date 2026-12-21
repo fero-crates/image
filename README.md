@@ -16,7 +16,7 @@ Pure-Fero image decoding, encoding, pixel manipulation, color conversion, and re
 | **TGA** | Yes | Yes | Uncompressed & RLE, 8/24/32-bit |
 | **PPM / PGM** | Yes | Yes | Binary P5 (grayscale) & P6 (RGB) |
 
-Also includes sRGB/linear color conversion (`Color`, `linear_to_srgb_channel`, `srgb_to_linear_channel`), resizing (`Nearest`, `Triangle`, `CatmullRom`, `Lanczos3`), mipmap chain generation, crop/flip/rotate, and alpha compositing.
+Also includes sRGB/linear color conversion (`Color::to_linear`, `Color::to_srgb`), resizing (`Nearest`, `Triangle`, `CatmullRom`, `Lanczos3`), mipmap chain generation, crop/flip/rotate, and alpha compositing.
 
 ## Quick Example
 

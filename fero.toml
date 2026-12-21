@@ -1,6 +1,6 @@
 [package]
 name = "image"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Fero image decoding, encoding (PNG, JPEG, WebP, OpenEXR, HDR, QOI, BMP, TGA, PPM), color conversion, and resizing"
 license = "MIT"
 repository = "https://github.com/fero-crates/image"

@@ -49,7 +49,7 @@ pub mod webp;
 use std::path::Path;
 
 pub use buffer::{FilterType, Image};
-pub use color::{Color, ColorType, linear_to_srgb_channel, rgb_to_luma8, srgb_to_linear_channel};
+pub use color::{Color, ColorType};
 pub use error::{ImageError, ImageResult};
 pub use exr::ExrImage;
 pub use hdr::HdrImage;

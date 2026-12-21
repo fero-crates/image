@@ -4,7 +4,7 @@ use compress::{Compression, write::ZlibEncoder};
 use crc32::Hasher as Crc32;
 use image::{
     Color, ColorType, FilterType, Image, ImageError, ImageFormat, bmp, guess_format,
-    load_from_memory, load_from_memory_with_format, png, ppm, qoi, rgb_to_luma8, tga,
+    load_from_memory, load_from_memory_with_format, png, ppm, qoi, tga,
 };
 
 fn make_gradient_image(w: u32, h: u32, color: ColorType) -> Image {
@@ -67,8 +67,12 @@ fn color_and_conversions() {
 
     let mid = Color::BLACK.lerp(Color::WHITE, 0.5);
     assert!((mid.r - 0.5).abs() < 1e-6);
-    assert_eq!(rgb_to_luma8(255, 255, 255), 255);
-    assert_eq!(rgb_to_luma8(0, 0, 0), 0);
+    // White/black RGB -> Luma8 conversion via Image::to_luma8
+    let mut wb = Image::new(2, 1, ColorType::Rgb8);
+    wb.put_pixel_rgba(0, 0, [255, 255, 255, 255]);
+    wb.put_pixel_rgba(1, 0, [0, 0, 0, 255]);
+    let luma = wb.to_luma8();
+    assert_eq!(luma.as_bytes(), &[255, 0]);
 }
 
 #[test]
