@@ -841,18 +841,15 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
         pos += chunk_sz + (chunk_sz & 1);
     }
 
-    let payload = match vp8l_payload {
-        Some(p) => p,
-        None => {
-            if has_lossy_vp8 {
-                return Err(ImageError::Unsupported(
-                    "lossy VP8 WebP is not supported; lossless VP8L WebP is supported".to_string(),
-                ));
-            }
-            return Err(ImageError::Decoding(
-                "WebP file contains no VP8L image chunk".to_string(),
+    let Some(payload) = vp8l_payload else {
+        if has_lossy_vp8 {
+            return Err(ImageError::Unsupported(
+                "lossy VP8 WebP is not supported; lossless VP8L WebP is supported".to_string(),
             ));
         }
+        return Err(ImageError::Decoding(
+            "WebP file contains no VP8L image chunk".to_string(),
+        ));
     };
 
     if payload.len() < 5 || payload[0] != 0x2f {
