@@ -475,22 +475,31 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
 
                 // Decode progressive scan in-place into coeff_planes
                 prog_scans += 1;
-                pos = decode_progressive_scan(
-                    bytes,
-                    pos,
+                let frame = ProgressiveFrame {
                     width,
                     height,
-                    prog_mcus_x,
-                    prog_mcus_y,
+                    mcus_x: prog_mcus_x,
+                    mcus_y: prog_mcus_y,
                     restart_interval,
-                    &mut comps,
-                    &scan_comps,
-                    &dc_tables,
-                    &ac_tables,
+                };
+                let scan = ProgressiveScan {
+                    start_pos: pos,
+                    comps: &scan_comps,
                     ss,
                     se,
                     ah,
                     al,
+                };
+                let tables = HuffTableSet {
+                    dc: &dc_tables,
+                    ac: &ac_tables,
+                };
+                pos = decode_progressive_scan(
+                    bytes,
+                    &frame,
+                    &scan,
+                    &tables,
+                    &mut comps,
                     &mut coeff_planes,
                 )?;
             }
@@ -990,34 +999,45 @@ pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
     encode_with_quality(img, 85)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_progressive_scan(
-    bytes: &[u8],
-    start_pos: usize,
+struct ProgressiveFrame {
     width: usize,
     height: usize,
     mcus_x: usize,
     mcus_y: usize,
     restart_interval: usize,
-    comps: &mut [Component],
-    scan_comps: &[usize],
-    dc_tables: &[HuffTable; 4],
-    ac_tables: &[HuffTable; 4],
+}
+
+struct ProgressiveScan<'a> {
+    start_pos: usize,
+    comps: &'a [usize],
     ss: usize,
     se: usize,
     ah: u32,
     al: u32,
+}
+
+struct HuffTableSet<'a> {
+    dc: &'a [HuffTable; 4],
+    ac: &'a [HuffTable; 4],
+}
+
+fn decode_progressive_scan(
+    bytes: &[u8],
+    frame: &ProgressiveFrame,
+    scan: &ProgressiveScan<'_>,
+    tables: &HuffTableSet<'_>,
+    comps: &mut [Component],
     coeff_planes: &mut [Vec<[i32; 64]>],
 ) -> ImageResult<usize> {
     for c in comps.iter_mut() {
         c.dc_pred = 0;
     }
-    let mut br = BitReader::new(bytes, start_pos);
+    let mut br = BitReader::new(bytes, scan.start_pos);
     let mut eob_run = 0usize;
     let mut mcu_count = 0usize;
 
-    if scan_comps.len() == 1 {
-        let ci = scan_comps[0];
+    if scan.comps.len() == 1 {
+        let ci = scan.comps[0];
         let mut max_h = 1usize;
         let mut max_v = 1usize;
         for c in comps.iter() {
@@ -1028,9 +1048,9 @@ fn decode_progressive_scan(
                 max_v = c.v_samp;
             }
         }
-        let plane_bw = mcus_x * comps[ci].h_samp;
-        let comp_w = (width * comps[ci].h_samp + max_h - 1) / max_h;
-        let comp_h = (height * comps[ci].v_samp + max_v - 1) / max_v;
+        let plane_bw = frame.mcus_x * comps[ci].h_samp;
+        let comp_w = (frame.width * comps[ci].h_samp + max_h - 1) / max_h;
+        let comp_h = (frame.height * comps[ci].v_samp + max_v - 1) / max_v;
         let bx_count = (comp_w + 7) / 8;
         let by_count = (comp_h + 7) / 8;
         let dc_id = comps[ci].dc_id;
@@ -1038,7 +1058,10 @@ fn decode_progressive_scan(
 
         for by in 0..by_count {
             for bx in 0..bx_count {
-                if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                if frame.restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count % frame.restart_interval == 0
+                {
                     br.reset_bits();
                     if br.pos + 1 < bytes.len() && bytes[br.pos] == 0xff {
                         br.pos += 2;
@@ -1052,21 +1075,20 @@ fn decode_progressive_scan(
                     &mut br,
                     &mut coeff_planes[ci][bidx],
                     &mut comps[ci].dc_pred,
-                    &dc_tables[dc_id],
-                    &ac_tables[ac_id],
-                    ss,
-                    se,
-                    ah,
-                    al,
+                    (&tables.dc[dc_id], &tables.ac[ac_id]),
+                    scan,
                     &mut eob_run,
                 )?;
             }
         }
     } else {
         // Interleaved DC scan across multiple components
-        for my in 0..mcus_y {
-            for mx in 0..mcus_x {
-                if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+        for my in 0..frame.mcus_y {
+            for mx in 0..frame.mcus_x {
+                if frame.restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count % frame.restart_interval == 0
+                {
                     br.reset_bits();
                     if br.pos + 1 < bytes.len() && bytes[br.pos] == 0xff {
                         br.pos += 2;
@@ -1077,10 +1099,10 @@ fn decode_progressive_scan(
                     eob_run = 0;
                 }
                 mcu_count += 1;
-                for &ci in scan_comps.iter() {
+                for &ci in scan.comps.iter() {
                     let h_s = comps[ci].h_samp;
                     let v_s = comps[ci].v_samp;
-                    let plane_bw = mcus_x * h_s;
+                    let plane_bw = frame.mcus_x * h_s;
                     let dc_id = comps[ci].dc_id;
                     let ac_id = comps[ci].ac_id;
                     for by in 0..v_s {
@@ -1090,12 +1112,8 @@ fn decode_progressive_scan(
                                 &mut br,
                                 &mut coeff_planes[ci][bidx],
                                 &mut comps[ci].dc_pred,
-                                &dc_tables[dc_id],
-                                &ac_tables[ac_id],
-                                ss,
-                                se,
-                                ah,
-                                al,
+                                (&tables.dc[dc_id], &tables.ac[ac_id]),
+                                scan,
                                 &mut eob_run,
                             )?;
                         }
@@ -1119,19 +1137,16 @@ fn decode_progressive_scan(
     Ok(p)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_progressive_block(
     br: &mut BitReader,
     block: &mut [i32; 64],
     dc_pred: &mut i32,
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
-    ss: usize,
-    se: usize,
-    ah: u32,
-    al: u32,
+    tables: (&HuffTable, &HuffTable),
+    scan: &ProgressiveScan<'_>,
     eob_run: &mut usize,
 ) -> ImageResult<()> {
+    let (dc_table, ac_table) = tables;
+    let (ss, se, ah, al) = (scan.ss, scan.se, scan.ah, scan.al);
     if ss == 0 {
         if ah == 0 {
             let s = br.decode_huff(dc_table)? as i32;

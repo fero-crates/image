@@ -2,10 +2,7 @@ use std::io::Write;
 
 use compress::{Compression, write::ZlibEncoder};
 use crc32::Hasher as Crc32;
-use image::{
-    Color, ColorType, FilterType, Image, ImageError, ImageFormat, bmp, guess_format,
-    load_from_memory, load_from_memory_with_format, png, ppm, qoi, tga,
-};
+use image::{Color, ColorType, FilterType, Image, ImageError, ImageFormat, bmp, png, ppm, qoi, tga};
 
 fn make_gradient_image(w: u32, h: u32, color: ColorType) -> Image {
     let mut img = Image::new(w, h, color);
@@ -143,8 +140,8 @@ fn png_roundtrip_all_color_types() {
     ] {
         let img = make_gradient_image(37, 29, color);
         let bytes = png::encode(&img).unwrap();
-        assert_eq!(guess_format(&bytes).unwrap(), ImageFormat::Png);
-        let decoded = load_from_memory(&bytes).unwrap();
+        assert_eq!(ImageFormat::from_bytes(&bytes).unwrap(), ImageFormat::Png);
+        let decoded = Image::from_memory(&bytes).unwrap();
         assert_eq!(decoded, img);
     }
 }
@@ -249,37 +246,37 @@ fn qoi_bmp_tga_ppm_roundtrips() {
             img.put_pixel_rgba(x, 0, [11, 22, 33, 255]);
         }
         let encoded = qoi::encode(&img).unwrap();
-        assert_eq!(guess_format(&encoded).unwrap(), ImageFormat::Qoi);
-        assert_eq!(load_from_memory(&encoded).unwrap(), img);
+        assert_eq!(ImageFormat::from_bytes(&encoded).unwrap(), ImageFormat::Qoi);
+        assert_eq!(Image::from_memory(&encoded).unwrap(), img);
     }
 
     // BMP (24-bit RGB with unaligned width 13 for row padding, and 32-bit RGBA)
     let bmp_rgb = make_gradient_image(13, 9, ColorType::Rgb8);
     let bmp_bytes = bmp::encode(&bmp_rgb).unwrap();
-    assert_eq!(guess_format(&bmp_bytes).unwrap(), ImageFormat::Bmp);
-    assert_eq!(load_from_memory(&bmp_bytes).unwrap(), bmp_rgb);
+    assert_eq!(ImageFormat::from_bytes(&bmp_bytes).unwrap(), ImageFormat::Bmp);
+    assert_eq!(Image::from_memory(&bmp_bytes).unwrap(), bmp_rgb);
 
     let bmp_rgba = make_gradient_image(11, 7, ColorType::Rgba8);
     let bmp_rgba_bytes = bmp::encode(&bmp_rgba).unwrap();
-    assert_eq!(load_from_memory(&bmp_rgba_bytes).unwrap(), bmp_rgba);
+    assert_eq!(Image::from_memory(&bmp_rgba_bytes).unwrap(), bmp_rgba);
 
     // TGA (L8, RGB8, RGBA8 via RLE)
     for color in [ColorType::L8, ColorType::Rgb8, ColorType::Rgba8] {
         let img = make_gradient_image(19, 15, color);
         let encoded = tga::encode(&img).unwrap();
-        let decoded = load_from_memory_with_format(&encoded, ImageFormat::Tga).unwrap();
+        let decoded = Image::from_memory_with_format(&encoded, ImageFormat::Tga).unwrap();
         assert_eq!(decoded, img);
     }
 
     // PPM / PGM (P5 and P6 + header comments)
     let gray = make_gradient_image(17, 11, ColorType::L8);
     let pgm = ppm::encode(&gray).unwrap();
-    assert_eq!(guess_format(&pgm).unwrap(), ImageFormat::Ppm);
-    assert_eq!(load_from_memory(&pgm).unwrap(), gray);
+    assert_eq!(ImageFormat::from_bytes(&pgm).unwrap(), ImageFormat::Ppm);
+    assert_eq!(Image::from_memory(&pgm).unwrap(), gray);
 
     let rgb = make_gradient_image(17, 11, ColorType::Rgb8);
     let ppm_bytes = ppm::encode(&rgb).unwrap();
-    assert_eq!(load_from_memory(&ppm_bytes).unwrap(), rgb);
+    assert_eq!(Image::from_memory(&ppm_bytes).unwrap(), rgb);
 
     let mut commented = b"P6\n# test comment\n2 1\n255\n".to_vec();
     commented.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
@@ -320,8 +317,8 @@ fn jpeg_hdr_overlay_and_mipmaps() {
     // 1. JPEG encode/decode roundtrip (lossy, check close tolerance on smooth image)
     let smooth = make_gradient_image(32, 24, ColorType::Rgb8);
     let jpg = jpeg::encode_with_quality(&smooth, 95).unwrap();
-    assert_eq!(guess_format(&jpg).unwrap(), ImageFormat::Jpeg);
-    let dec_jpg = load_from_memory(&jpg).unwrap();
+    assert_eq!(ImageFormat::from_bytes(&jpg).unwrap(), ImageFormat::Jpeg);
+    let dec_jpg = Image::from_memory(&jpg).unwrap();
     assert_eq!(dec_jpg.dimensions(), (32, 24));
     assert_eq!(dec_jpg.color(), ColorType::Rgb8);
     // Check average error is small at quality 95
@@ -339,12 +336,12 @@ fn jpeg_hdr_overlay_and_mipmaps() {
     hdr_img.put_pixel(0, 0, [4.0, 2.0, 0.5]);
     hdr_img.put_pixel(7, 3, [0.25, 8.0, 1.0]);
     let hdr_bytes = hdr::encode_hdr(&hdr_img).unwrap();
-    assert_eq!(guess_format(&hdr_bytes).unwrap(), ImageFormat::Hdr);
+    assert_eq!(ImageFormat::from_bytes(&hdr_bytes).unwrap(), ImageFormat::Hdr);
     let dec_hdr = hdr::decode_hdr(&hdr_bytes).unwrap();
     assert_eq!((dec_hdr.width, dec_hdr.height), (8, 4));
     let p0 = dec_hdr.get_pixel(0, 0);
     assert!((p0[0] - 4.0).abs() < 0.1 && (p0[1] - 2.0).abs() < 0.1 && (p0[2] - 0.5).abs() < 0.05);
-    let ldr = load_from_memory(&hdr_bytes).unwrap();
+    let ldr = Image::from_memory(&hdr_bytes).unwrap();
     assert_eq!(ldr.dimensions(), (8, 4));
 
     // 3. copy_from, overlay (alpha blending), and generate_mipmaps
@@ -461,7 +458,7 @@ fn webp_and_exr_roundtrips_and_f16() {
         }
     }
     let exr_bytes = exr::encode_exr(&exr_img).unwrap();
-    assert_eq!(guess_format(&exr_bytes).unwrap(), ImageFormat::Exr);
+    assert_eq!(ImageFormat::from_bytes(&exr_bytes).unwrap(), ImageFormat::Exr);
     assert_eq!(ImageFormat::from_extension("EXR"), Some(ImageFormat::Exr));
 
     let dec_exr = exr::decode_exr(&exr_bytes).unwrap();
@@ -472,7 +469,7 @@ fn webp_and_exr_roundtrips_and_f16() {
     assert!((p_a[2] - 4.0).abs() < 0.01);
     assert!((p_a[3] - 0.5).abs() < 0.01);
 
-    let ldr_exr = load_from_memory(&exr_bytes).unwrap();
+    let ldr_exr = Image::from_memory(&exr_bytes).unwrap();
     assert_eq!(ldr_exr.dimensions(), (20, 18));
     assert_eq!(ldr_exr.color(), ColorType::Rgba8);
     assert_eq!(dec_exr.to_hdr_image().width, 20);
@@ -480,9 +477,9 @@ fn webp_and_exr_roundtrips_and_f16() {
     // 3. WebP lossless VP8L roundtrip (gradient with varying alpha + solid color)
     let grad = make_gradient_image(23, 19, ColorType::Rgba8);
     let webp_bytes = webp::encode(&grad).unwrap();
-    assert_eq!(guess_format(&webp_bytes).unwrap(), ImageFormat::WebP);
+    assert_eq!(ImageFormat::from_bytes(&webp_bytes).unwrap(), ImageFormat::WebP);
     assert_eq!(ImageFormat::from_extension("webp"), Some(ImageFormat::WebP));
-    let dec_webp = load_from_memory(&webp_bytes).unwrap();
+    let dec_webp = Image::from_memory(&webp_bytes).unwrap();
     assert_eq!(dec_webp.dimensions(), (23, 19));
     assert_eq!(dec_webp.color(), ColorType::Rgba8);
     assert_eq!(dec_webp.as_bytes(), grad.as_bytes());
