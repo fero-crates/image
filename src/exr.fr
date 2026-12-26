@@ -5,10 +5,7 @@
 
 use std::io::{Read, Write};
 
-use compress::{
-    Compression,
-    zlib::{read::ZlibDecoder, write::ZlibEncoder},
-};
+use compress::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use crate::{
     buffer::Image,

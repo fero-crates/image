@@ -1,41 +1,31 @@
 //! Error types for image decoding, encoding, and I/O.
 
-use std::{error, fmt, io};
+use std::io;
+
+use errors::Error;
 
 /// Result alias for image operations.
 pub type ImageResult<T> = Result<T, ImageError>;
 
 /// Errors returned while decoding, encoding, or processing images.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ImageError {
     /// Underlying I/O failure when reading or writing files/streams.
-    Io(io::Error),
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
     /// The input data is malformed, truncated, or failed checksum validation.
+    #[error("image decoding error: {0}")]
     Decoding(String),
     /// Encoding failed (e.g. invalid dimensions or stream error).
+    #[error("image encoding error: {0}")]
     Encoding(String),
     /// The requested image format or color type is not supported.
+    #[error("unsupported image feature: {0}")]
     Unsupported(String),
     /// Invalid parameter such as zero dimensions or mismatched buffer length.
+    #[error("invalid image parameter: {0}")]
     Parameter(String),
-}
-
-impl fmt::Display for ImageError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            ImageError::Io(e) => write!(f, "I/O error: {}", e),
-            ImageError::Decoding(msg) => write!(f, "image decoding error: {}", msg),
-            ImageError::Encoding(msg) => write!(f, "image encoding error: {}", msg),
-            ImageError::Unsupported(msg) => write!(f, "unsupported image feature: {}", msg),
-            ImageError::Parameter(msg) => write!(f, "invalid image parameter: {}", msg),
-        }
-    }
-}
-
-impl error::Error for ImageError {}
-
-impl From<io::Error> for ImageError {
-    fn from(e: io::Error) -> ImageError {
-        ImageError::Io(e)
-    }
 }
