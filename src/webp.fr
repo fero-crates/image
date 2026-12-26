@@ -924,6 +924,11 @@ fn reverse_bits8(mut b: u8) -> u32 {
 }
 
 /// Encodes `img` into a standards-compliant lossless WebP (`VP8L` / RFC 9649) byte stream.
+///
+/// Note: Constant channels are collapsed to 1-symbol prefix trees, while non-constant channels
+/// are written with fixed 8-bit prefix codes without VP8L spatial transforms or LZ77
+/// back-references. Output for photographic or noisy images is therefore slightly larger than
+/// raw RGBA bytes.
 pub fn encode(img: &Image) -> ImageResult<Vec<u8>> {
     let w = img.width();
     let h = img.height();

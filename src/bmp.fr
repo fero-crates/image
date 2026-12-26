@@ -71,8 +71,16 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
     }
 
     let in_bpp = (bpp_bits / 8) as usize;
-    let row_stride = ((width as usize * in_bpp) + 3) & !3;
-    if data_offset + row_stride * height as usize > bytes.len() {
+    let raw_row = (width as usize)
+        .checked_mul(in_bpp)
+        .and_then(|n| n.checked_add(3))
+        .ok_or_else(|| ImageError::Decoding("BMP row stride overflow".to_string()))?;
+    let row_stride = raw_row & !3;
+    let total_src = row_stride
+        .checked_mul(height as usize)
+        .and_then(|n| data_offset.checked_add(n))
+        .ok_or_else(|| ImageError::Decoding("BMP data size overflow".to_string()))?;
+    if total_src > bytes.len() {
         return Err(ImageError::Decoding("truncated BMP pixel data".to_string()));
     }
 
@@ -81,7 +89,11 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
     } else {
         ColorType::Rgb8
     };
-    let mut out = vec![0u8; width as usize * height as usize * in_bpp];
+    let out_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(in_bpp))
+        .ok_or_else(|| ImageError::Decoding("BMP dimensions overflow".to_string()))?;
+    let mut out = vec![0u8; out_len];
     for y in 0..height as usize {
         let src_row = if top_down { y } else { height as usize - 1 - y };
         let src_base = data_offset + src_row * row_stride;

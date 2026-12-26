@@ -1,0 +1,54 @@
+//! High-Dynamic-Range (Radiance HDR & OpenEXR) Creation and Tone Mapping Example.
+//!
+//! Constructs a linear-light floating-point scene with bright highlights (`> 1.0`),
+//! round-trips through OpenEXR (`.exr`) and Radiance HDR (`.hdr`), and tone-maps
+//! to 8-bit sRGB PNG via Reinhard tone mapping.
+//!
+//! Run:
+//! ```sh
+//! fero run --example hdr_tonemap
+//! ```
+
+#[cfg(all(feature = "exr", feature = "hdr", feature = "png"))]
+fn main() {
+    use image::{ExrImage, ImageFormat, exr, hdr};
+
+    let mut exr_img = ExrImage::new(32, 16);
+    for y in 0..exr_img.height() {
+        for x in 0..exr_img.width() {
+            let u = (x as f32) / (exr_img.width() as f32);
+            let v = (y as f32) / (exr_img.height() as f32);
+            // Bright sun-like highlight in the upper right (> 1.0 linear radiance)
+            let dx = u - 0.75;
+            let dy = v - 0.25;
+            let glow = 8.0 / (1.0 + 40.0 * (dx * dx + dy * dy));
+            exr_img.put_pixel(x, y, [0.2 + glow, 0.15 + glow * 0.8, 0.3 + v, 1.0]);
+        }
+    }
+
+    let exr_bytes = exr::encode_exr(&exr_img).expect("EXR encode failed");
+    let decoded_exr = exr::decode_exr(&exr_bytes).expect("EXR decode failed");
+    let hdr_img = decoded_exr.to_hdr_image();
+    let hdr_bytes = hdr::encode_hdr(&hdr_img).expect("HDR encode failed");
+    let decoded_hdr = hdr::decode_hdr(&hdr_bytes).expect("HDR decode failed");
+
+    let ldr = decoded_exr.to_ldr_rgba8(1.0);
+    let png_bytes = ldr.encode(ImageFormat::Png).expect("PNG encode failed");
+
+    println!(
+        "EXR: {} bytes | HDR: {} bytes | Tone-mapped PNG: {} bytes",
+        exr_bytes.len(),
+        hdr_bytes.len(),
+        png_bytes.len()
+    );
+    println!(
+        "Peak sun pixel (linear HDR): {:?} -> sRGB LDR: {:?}",
+        decoded_hdr.get_pixel(24, 4),
+        ldr.get_pixel_rgba(24, 4)
+    );
+}
+
+#[cfg(not(all(feature = "exr", feature = "hdr", feature = "png")))]
+fn main() {
+    println!("Enable features `exr`, `hdr`, and `png` to run this example.");
+}

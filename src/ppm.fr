@@ -68,13 +68,19 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
         return Err(ImageError::Decoding("truncated Netpbm header".to_string()));
     }
     pos += 1;
-    let need = width as usize * height as usize * color.bytes_per_pixel();
-    if pos + need > bytes.len() {
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(color.bytes_per_pixel()))
+        .ok_or_else(|| ImageError::Decoding("Netpbm dimensions overflow".to_string()))?;
+    let Some(end) = pos.checked_add(need) else {
+        return Err(ImageError::Decoding("Netpbm offset overflow".to_string()));
+    };
+    if end > bytes.len() {
         return Err(ImageError::Decoding(
             "truncated Netpbm pixel data".to_string(),
         ));
     }
-    let mut data = bytes[pos..pos + need].to_vec();
+    let mut data = bytes[pos..end].to_vec();
     if maxval != 255 {
         for b in data.iter_mut() {
             *b = ((*b as u32 * 255 + maxval / 2) / maxval) as u8;

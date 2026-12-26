@@ -553,7 +553,11 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
         ColorType::Rgb8
     };
     let bpp = color.bytes_per_pixel();
-    let mut out = vec![0u8; width * height * bpp];
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(bpp))
+        .ok_or_else(|| ImageError::Decoding("JPEG dimensions overflow".to_string()))?;
+    let mut out = vec![0u8; out_len];
 
     // Working MCU planes (at most 2x2 blocks per component in standard baseline)
     let mut mcu_bufs: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
@@ -1272,7 +1276,11 @@ fn finish_progressive_image(
         ColorType::Rgb8
     };
     let bpp = color.bytes_per_pixel();
-    let mut out = vec![0u8; width * height * bpp];
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(bpp))
+        .ok_or_else(|| ImageError::Decoding("JPEG dimensions overflow".to_string()))?;
+    let mut out = vec![0u8; out_len];
 
     let mut mcu_bufs: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
     for c in comps.iter() {

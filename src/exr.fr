@@ -32,30 +32,127 @@ pub struct ExrImage {
 
 impl ExrImage {
     /// Creates an opaque black EXR image of `width × height` pixels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize`.
     pub fn new(width: u32, height: u32) -> ExrImage {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .expect("EXR image dimensions overflow");
         ExrImage {
             width,
             height,
-            data: vec![[0.0, 0.0, 0.0, 1.0]; width as usize * height as usize],
+            data: vec![[0.0, 0.0, 0.0, 1.0]; len],
         }
     }
 
+    /// Constructs an [`ExrImage`] from raw linear RGBA pixels, verifying buffer length.
+    pub fn from_raw(width: u32, height: u32, data: Vec<[f32; 4]>) -> ImageResult<ExrImage> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| ImageError::Parameter("EXR image dimensions overflow".to_string()))?;
+        if data.len() != expected {
+            return Err(ImageError::Parameter(
+                format!(
+                "EXR buffer length {} does not match {}x{} (expected {})",
+                data.len(),
+                width,
+                height,
+                expected
+            ),
+            ));
+        }
+        Ok(ExrImage {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Image width in pixels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Image height in pixels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns `(width, height)` in pixels.
+    #[inline]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Returns the linear RGBA pixel slice in row-major order.
+    #[inline]
+    pub fn pixels(&self) -> &[[f32; 4]] {
+        &self.data
+    }
+
+    /// Returns a mutable reference to the linear RGBA pixel slice.
+    #[inline]
+    pub fn pixels_mut(&mut self) -> &mut [[f32; 4]] {
+        &mut self.data
+    }
+
     /// Reads linear RGBA pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.data` was shortened below
+    /// `width * height`.
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> [f32; 4] {
+        assert!(
+            x < self.width && y < self.height,
+            "EXR pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         self.data[y as usize * self.width as usize + x as usize]
     }
 
     /// Writes linear RGBA pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.data` was shortened below
+    /// `width * height`.
     #[inline]
     pub fn put_pixel(&mut self, x: u32, y: u32, rgba: [f32; 4]) {
+        assert!(
+            x < self.width && y < self.height,
+            "EXR pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         self.data[y as usize * self.width as usize + x as usize] = rgba;
     }
 
     /// Converts this EXR image to an 8-bit sRGB RGBA [`Image`] using Reinhard tone mapping.
     pub fn to_ldr_rgba8(&self, exposure: f32) -> Image {
-        let mut out = Vec::with_capacity(self.data.len() * 4);
-        for &[r, g, b, a] in self.data.iter() {
+        let Some(pixel_count) = (self.width as usize).checked_mul(self.height as usize) else {
+            return Image::new(0, 0, ColorType::Rgba8);
+        };
+        let Some(byte_len) = pixel_count.checked_mul(4) else {
+            return Image::new(0, 0, ColorType::Rgba8);
+        };
+        let mut out = Vec::with_capacity(byte_len);
+        for i in 0..pixel_count {
+            let [r, g, b, a] = if i < self.data.len() {
+                self.data[i]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
             let er = (r * exposure).max(0.0);
             let eg = (g * exposure).max(0.0);
             let eb = (b * exposure).max(0.0);
@@ -67,7 +164,8 @@ impl ExrImage {
             out.push((tb * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
             out.push((a.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
         }
-        Image::from_raw(self.width, self.height, ColorType::Rgba8, out).unwrap()
+        Image::from_raw(self.width, self.height, ColorType::Rgba8, out)
+            .unwrap_or_else(|_| Image::new(0, 0, ColorType::Rgba8))
     }
 
     /// Converts this EXR image into an RGB [`HdrImage`] (discarding alpha).
@@ -276,17 +374,19 @@ fn exr_rle_decode(src: &[u8], expected_len: usize) -> ImageResult<Vec<u8>> {
         pos += 1;
         if count < 0 {
             let n = (-(count as i32)) as usize;
-            if pos + n > src.len() {
+            if pos + n > src.len() || out.len() + n > expected_len {
                 return Err(ImageError::Decoding(
-                    "truncated EXR RLE literal".to_string(),
+                    "truncated or overflowing EXR RLE literal".to_string(),
                 ));
             }
             out.extend_from_slice(&src[pos..pos + n]);
             pos += n;
         } else {
             let n = (count as usize) + 1;
-            if pos >= src.len() {
-                return Err(ImageError::Decoding("truncated EXR RLE run".to_string()));
+            if pos >= src.len() || out.len() + n > expected_len {
+                return Err(ImageError::Decoding(
+                    "truncated or overflowing EXR RLE run".to_string(),
+                ));
             }
             let val = src[pos];
             pos += 1;
@@ -348,13 +448,18 @@ pub fn decode_exr(bytes: &[u8]) -> ImageResult<ExrImage> {
         }
         let _attr_type = read_cstr(bytes, &mut pos)?;
         let attr_size = read_u32_le(bytes, &mut pos)? as usize;
-        if pos + attr_size > bytes.len() {
+        let Some(attr_end) = pos.checked_add(attr_size) else {
+            return Err(ImageError::Decoding(
+                "OpenEXR attribute size overflow".to_string(),
+            ));
+        };
+        if attr_end > bytes.len() {
             return Err(ImageError::Decoding(
                 "truncated OpenEXR attribute payload".to_string(),
             ));
         }
-        let payload = &bytes[pos..pos + attr_size];
-        pos += attr_size;
+        let payload = &bytes[pos..attr_end];
+        pos = attr_end;
 
         if name == "channels" {
             let mut cp = 0usize;
@@ -394,8 +499,19 @@ pub fn decode_exr(bytes: &[u8]) -> ImageResult<ExrImage> {
             "invalid OpenEXR dimensions or channels".to_string(),
         ));
     }
-    let width = (x_max - x_min + 1) as u32;
-    let height = (y_max - y_min + 1) as u32;
+    let width_i64 = (x_max as i64) - (x_min as i64) + 1;
+    let height_i64 = (y_max as i64) - (y_min as i64) + 1;
+    if width_i64 <= 0
+        || height_i64 <= 0
+        || width_i64 > (u32::MAX as i64)
+        || height_i64 > (u32::MAX as i64)
+    {
+        return Err(ImageError::Decoding(
+            "OpenEXR dimensions out of range".to_string(),
+        ));
+    }
+    let width = width_i64 as u32;
+    let height = height_i64 as u32;
 
     let lines_per_block: usize = match compression {
         0 | 1 | 2 => 1, // NO_COMPRESSION, RLE, ZIPS
@@ -409,16 +525,49 @@ pub fn decode_exr(bytes: &[u8]) -> ImageResult<ExrImage> {
             ));
         }
     };
-    let num_blocks = ((height as usize) + lines_per_block - 1) / lines_per_block;
+    let num_blocks = (height as usize)
+        .checked_add(lines_per_block - 1)
+        .ok_or_else(|| ImageError::Decoding("OpenEXR block count overflow".to_string()))?
+        / lines_per_block;
+
+    let offset_table_bytes = num_blocks
+        .checked_mul(8)
+        .ok_or_else(|| ImageError::Decoding("OpenEXR offset table overflow".to_string()))?;
+    let Some(table_end) = pos.checked_add(offset_table_bytes) else {
+        return Err(ImageError::Decoding(
+            "OpenEXR offset table offset overflow".to_string(),
+        ));
+    };
+    if table_end > bytes.len() {
+        return Err(ImageError::Decoding(
+            "truncated OpenEXR line offset table".to_string(),
+        ));
+    }
 
     // Read line offset table
     let mut offsets = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
-        offsets.push(read_u64_le(bytes, &mut pos)? as usize);
+        let off = read_u64_le(bytes, &mut pos)?;
+        if off > (bytes.len() as u64) {
+            return Err(ImageError::Decoding(
+                "OpenEXR scanline block offset out of range".to_string(),
+            ));
+        }
+        offsets.push(off as usize);
     }
 
-    let bytes_per_pixel_line: usize = channels.iter().map(|c| c.byte_size()).sum();
-    let line_bytes = (width as usize) * bytes_per_pixel_line;
+    let _pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ImageError::Decoding("OpenEXR dimensions overflow".to_string()))?;
+    let mut bytes_per_pixel_line = 0usize;
+    for c in channels.iter() {
+        bytes_per_pixel_line = bytes_per_pixel_line
+            .checked_add(c.byte_size())
+            .ok_or_else(|| ImageError::Decoding("OpenEXR channel size overflow".to_string()))?;
+    }
+    let line_bytes = (width as usize)
+        .checked_mul(bytes_per_pixel_line)
+        .ok_or_else(|| ImageError::Decoding("OpenEXR scanline size overflow".to_string()))?;
     let mut out = ExrImage::new(width, height);
 
     let has_y_only = channels.len() == 1
@@ -427,21 +576,45 @@ pub fn decode_exr(bytes: &[u8]) -> ImageResult<ExrImage> {
     for &blk_off in offsets.iter() {
         let mut bp = blk_off;
         let y_start = read_i32_le(bytes, &mut bp)?;
-        let packed_size = read_i32_le(bytes, &mut bp)? as usize;
-        if bp + packed_size > bytes.len() {
+        let packed_size_i32 = read_i32_le(bytes, &mut bp)?;
+        if packed_size_i32 < 0 {
+            return Err(ImageError::Decoding(
+                "negative EXR scanline block size".to_string(),
+            ));
+        }
+        let packed_size = packed_size_i32 as usize;
+        let Some(block_end) = bp.checked_add(packed_size) else {
+            return Err(ImageError::Decoding(
+                "EXR scanline block offset overflow".to_string(),
+            ));
+        };
+        if block_end > bytes.len() {
             return Err(ImageError::Decoding(
                 "truncated EXR scanline block".to_string(),
             ));
         }
-        let y_rel = (y_start - y_min) as usize;
-        if y_rel >= height as usize {
+        let y_rel_i64 = (y_start as i64) - (y_min as i64);
+        if y_rel_i64 < 0 || y_rel_i64 >= (height as i64) {
             continue;
         }
+        let y_rel = y_rel_i64 as usize;
         let block_lines = ((height as usize) - y_rel).min(lines_per_block);
-        let raw_expected = block_lines * line_bytes;
-        let packed = &bytes[bp..bp + packed_size];
+        let raw_expected = block_lines
+            .checked_mul(line_bytes)
+            .ok_or_else(|| ImageError::Decoding("EXR block byte size overflow".to_string()))?;
+        let packed = &bytes[bp..block_end];
 
-        let raw_buf: Vec<u8> = if compression == 0 || packed_size == raw_expected {
+        let raw_buf: Vec<u8> = if compression == 0 {
+            if packed_size != raw_expected {
+                return Err(ImageError::Decoding(
+                    format!(
+                    "EXR uncompressed block size mismatch: got {}, expected {}",
+                    packed_size, raw_expected
+                ),
+                ));
+            }
+            packed.to_vec()
+        } else if packed_size == raw_expected {
             packed.to_vec()
         } else if compression == 1 {
             let rle = exr_rle_decode(packed, raw_expected)?;
@@ -546,6 +719,20 @@ pub fn encode_exr(img: &ExrImage) -> ImageResult<Vec<u8>> {
     }
     let w = img.width as usize;
     let h = img.height as usize;
+    let expected = w
+        .checked_mul(h)
+        .ok_or_else(|| ImageError::Parameter("EXR image dimensions overflow".to_string()))?;
+    if img.data.len() != expected {
+        return Err(ImageError::Parameter(
+            format!(
+            "EXR buffer length {} does not match {}x{} (expected {})",
+            img.data.len(),
+            img.width,
+            img.height,
+            expected
+        ),
+        ));
+    }
 
     let mut out = Vec::new();
     out.extend_from_slice(&EXR_MAGIC);

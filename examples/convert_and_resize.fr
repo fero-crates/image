@@ -1,0 +1,52 @@
+//! Image Format Conversion, Resizing, and Color Manipulation Example.
+//!
+//! Creates a procedural RGBA gradient image, resizes it with bilinear filtering,
+//! converts between color spaces, and round-trips through PNG, JPEG, WebP, and QOI.
+//!
+//! Run:
+//! ```sh
+//! fero run --example convert_and_resize
+//! ```
+
+use image::{ColorType, FilterType, Image, ImageFormat};
+
+fn main() {
+    let mut img = Image::new(64, 48, ColorType::Rgba8);
+    for y in 0..img.height() {
+        for x in 0..img.width() {
+            let r = ((x * 255) / img.width()) as u8;
+            let g = ((y * 255) / img.height()) as u8;
+            let b = 128u8;
+            let a = if (x + y) % 8 == 0 { 200 } else { 255 };
+            img.put_pixel_rgba(x, y, [r, g, b, a]);
+        }
+    }
+
+    let resized = img.resize(32, 24, FilterType::Triangle);
+    let gray = resized.to_luma8();
+    let mips = resized.generate_mipmaps(FilterType::CatmullRom);
+    println!(
+        "Original: {:?} | Resized: {:?} | Grayscale: {:?} | Mip levels: {}",
+        img.dimensions(),
+        resized.dimensions(),
+        gray.color(),
+        mips.len()
+    );
+
+    for fmt in [
+        ImageFormat::Png,
+        ImageFormat::Qoi,
+        ImageFormat::WebP,
+        ImageFormat::Jpeg,
+    ] {
+        let encoded = resized.encode(fmt).expect("encode failed");
+        let decoded = Image::from_memory(&encoded).expect("decode failed");
+        println!(
+            "  {:?}: {} bytes -> decoded {:?} ({:?})",
+            fmt,
+            encoded.len(),
+            decoded.dimensions(),
+            decoded.color()
+        );
+    }
+}

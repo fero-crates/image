@@ -42,8 +42,15 @@ pub struct Image {
 
 impl Image {
     /// Allocates a zero-initialized image of `width × height` pixels with the given `color` layout.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height * color.bytes_per_pixel()` overflows `usize`.
     pub fn new(width: u32, height: u32, color: ColorType) -> Image {
-        let len = (width as usize) * (height as usize) * color.bytes_per_pixel();
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(color.bytes_per_pixel()))
+            .expect("image dimensions overflow");
         Image {
             width,
             height,
@@ -53,6 +60,10 @@ impl Image {
     }
 
     /// Allocates an image filled with a uniform RGBA pixel (converted to `color`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height * color.bytes_per_pixel()` overflows `usize`.
     pub fn from_rgba_fill(width: u32, height: u32, color: ColorType, rgba: [u8; 4]) -> Image {
         let mut img = Image::new(width, height, color);
         for y in 0..height {
@@ -143,14 +154,30 @@ impl Image {
     }
 
     /// Returns a slice of the raw bytes for pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width()` or `y >= self.height()`.
     #[inline]
     pub fn pixel_bytes(&self, x: u32, y: u32) -> &[u8] {
+        assert!(
+            x < self.width && y < self.height,
+            "pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         let bpp = self.color.bytes_per_pixel();
         let off = (y as usize * self.width as usize + x as usize) * bpp;
         &self.data[off..off + bpp]
     }
 
     /// Reads pixel `(x, y)` converted to `[r, g, b, a]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width()` or `y >= self.height()`.
     #[inline]
     pub fn get_pixel_rgba(&self, x: u32, y: u32) -> [u8; 4] {
         let p = self.pixel_bytes(x, y);
@@ -163,8 +190,20 @@ impl Image {
     }
 
     /// Writes `[r, g, b, a]` to pixel `(x, y)` converting into `self.color()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width()` or `y >= self.height()`.
     #[inline]
     pub fn put_pixel_rgba(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        assert!(
+            x < self.width && y < self.height,
+            "pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         let bpp = self.color.bytes_per_pixel();
         let off = (y as usize * self.width as usize + x as usize) * bpp;
         match self.color {
@@ -631,6 +670,25 @@ impl Image {
         }
     }
 
+    /// Reads and decodes an image from `path`, detecting the format by magic bytes
+    /// (falling back to the file extension for headerless formats like TGA).
+    pub fn open<P: AsRef<Path>>(path: P) -> ImageResult<Image> {
+        let p = path.as_ref();
+        let bytes = std::fs::read(p)?;
+        if let Ok(fmt) = ImageFormat::from_bytes(&bytes) {
+            return Image::from_memory_with_format(&bytes, fmt);
+        }
+        if let Some(fmt) = ImageFormat::from_path(p) {
+            return Image::from_memory_with_format(&bytes, fmt);
+        }
+        Err(ImageError::Unsupported(
+            format!(
+            "could not detect image format for '{}'",
+            p.display()
+        ),
+        ))
+    }
+
     /// Decodes an image from `bytes`, automatically detecting the format from magic bytes.
     ///
     /// # Examples
@@ -639,9 +697,10 @@ impl Image {
     /// use image::{ColorType, Image, ImageFormat};
     ///
     /// let img = Image::new(4, 4, ColorType::Rgba8);
-    /// let png = img.encode(ImageFormat::Png).unwrap();
-    /// let decoded = Image::from_memory(&png).unwrap();
-    /// assert_eq!(decoded, img);
+    /// if let Ok(png) = img.encode(ImageFormat::Png) {
+    ///     let decoded = Image::from_memory(&png).unwrap();
+    ///     assert_eq!(decoded, img);
+    /// }
     /// ```
     pub fn from_memory(bytes: &[u8]) -> ImageResult<Image> {
         let format = ImageFormat::from_bytes(bytes)?;

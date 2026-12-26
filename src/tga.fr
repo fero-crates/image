@@ -57,15 +57,22 @@ pub fn decode(bytes: &[u8]) -> ImageResult<Image> {
     };
     let bpp = color.bytes_per_pixel();
     let mut pos = 18 + id_len;
-    let total_pixels = width as usize * height as usize;
-    let mut pixels = vec![0u8; total_pixels * bpp];
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ImageError::Decoding("TGA dimensions overflow".to_string()))?;
+    let need = total_pixels
+        .checked_mul(bpp)
+        .ok_or_else(|| ImageError::Decoding("TGA buffer size overflow".to_string()))?;
+    let mut pixels = vec![0u8; need];
 
     if !rle {
-        let need = total_pixels * bpp;
-        if pos + need > bytes.len() {
+        let Some(end) = pos.checked_add(need) else {
+            return Err(ImageError::Decoding("TGA offset overflow".to_string()));
+        };
+        if end > bytes.len() {
             return Err(ImageError::Decoding("truncated TGA pixel data".to_string()));
         }
-        pixels.copy_from_slice(&bytes[pos..pos + need]);
+        pixels.copy_from_slice(&bytes[pos..end]);
     } else {
         let mut written = 0usize;
         while written < total_pixels {

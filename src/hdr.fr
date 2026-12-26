@@ -19,30 +19,127 @@ pub struct HdrImage {
 
 impl HdrImage {
     /// Creates a zero-filled HDR image of `width × height` pixels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize`.
     pub fn new(width: u32, height: u32) -> HdrImage {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .expect("HDR image dimensions overflow");
         HdrImage {
             width,
             height,
-            data: vec![[0.0, 0.0, 0.0]; width as usize * height as usize],
+            data: vec![[0.0, 0.0, 0.0]; len],
         }
     }
 
+    /// Constructs an [`HdrImage`] from raw linear RGB pixels, verifying buffer length.
+    pub fn from_raw(width: u32, height: u32, data: Vec<[f32; 3]>) -> ImageResult<HdrImage> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| ImageError::Parameter("HDR image dimensions overflow".to_string()))?;
+        if data.len() != expected {
+            return Err(ImageError::Parameter(
+                format!(
+                "HDR buffer length {} does not match {}x{} (expected {})",
+                data.len(),
+                width,
+                height,
+                expected
+            ),
+            ));
+        }
+        Ok(HdrImage {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Image width in pixels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Image height in pixels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns `(width, height)` in pixels.
+    #[inline]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Returns the linear RGB pixel slice in row-major order.
+    #[inline]
+    pub fn pixels(&self) -> &[[f32; 3]] {
+        &self.data
+    }
+
+    /// Returns a mutable reference to the linear RGB pixel slice.
+    #[inline]
+    pub fn pixels_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.data
+    }
+
     /// Reads linear RGB pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.data` was shortened below
+    /// `width * height`.
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> [f32; 3] {
+        assert!(
+            x < self.width && y < self.height,
+            "HDR pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         self.data[y as usize * self.width as usize + x as usize]
     }
 
     /// Writes linear RGB pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.data` was shortened below
+    /// `width * height`.
     #[inline]
     pub fn put_pixel(&mut self, x: u32, y: u32, rgb: [f32; 3]) {
+        assert!(
+            x < self.width && y < self.height,
+            "HDR pixel coordinates ({}, {}) out of bounds for {}x{}",
+            x,
+            y,
+            self.width,
+            self.height
+        );
         self.data[y as usize * self.width as usize + x as usize] = rgb;
     }
 
     /// Converts this HDR image to an 8-bit sRGB [`Image`] using Reinhard tone mapping.
     pub fn to_ldr_rgb8(&self, exposure: f32) -> Image {
-        let mut out = Vec::with_capacity(self.data.len() * 3);
-        for &[r, g, b] in self.data.iter() {
+        let Some(pixel_count) = (self.width as usize).checked_mul(self.height as usize) else {
+            return Image::new(0, 0, ColorType::Rgb8);
+        };
+        let Some(byte_len) = pixel_count.checked_mul(3) else {
+            return Image::new(0, 0, ColorType::Rgb8);
+        };
+        let mut out = Vec::with_capacity(byte_len);
+        for i in 0..pixel_count {
+            let [r, g, b] = if i < self.data.len() {
+                self.data[i]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
             let er = (r * exposure).max(0.0);
             let eg = (g * exposure).max(0.0);
             let eb = (b * exposure).max(0.0);
@@ -53,7 +150,8 @@ impl HdrImage {
             out.push((tg * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
             out.push((tb * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
         }
-        Image::from_raw(self.width, self.height, ColorType::Rgb8, out).unwrap()
+        Image::from_raw(self.width, self.height, ColorType::Rgb8, out)
+            .unwrap_or_else(|_| Image::new(0, 0, ColorType::Rgb8))
     }
 }
 
@@ -143,6 +241,38 @@ pub fn decode_hdr(bytes: &[u8]) -> ImageResult<HdrImage> {
         ),
         ));
     }
+    let flip_y = match parts[0] {
+        "-Y" => false,
+        "+Y" => true,
+        "-X" | "+X" => {
+            return Err(ImageError::Unsupported(
+                format!(
+                "transposed HDR orientation '{}' is not supported",
+                res_line
+            ),
+            ));
+        }
+        _ => {
+            return Err(ImageError::Decoding(
+                format!(
+                "invalid HDR resolution line '{}'",
+                res_line
+            ),
+            ));
+        }
+    };
+    let flip_x = match parts[2] {
+        "+X" => false,
+        "-X" => true,
+        _ => {
+            return Err(ImageError::Decoding(
+                format!(
+                "invalid HDR resolution line '{}'",
+                res_line
+            ),
+            ));
+        }
+    };
     let height = parts[1]
         .parse::<u32>()
         .map_err(|_| ImageError::Decoding("invalid HDR height".to_string()))?;
@@ -155,10 +285,18 @@ pub fn decode_hdr(bytes: &[u8]) -> ImageResult<HdrImage> {
 
     let w = width as usize;
     let h = height as usize;
-    let mut out = Vec::with_capacity(w * h);
-    let mut scan = vec![0u8; w * 4];
+    let pixel_count = w
+        .checked_mul(h)
+        .ok_or_else(|| ImageError::Decoding("HDR dimensions overflow".to_string()))?;
+    let scan_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| ImageError::Decoding("HDR scanline size overflow".to_string()))?;
+    let mut out = vec![[0.0, 0.0, 0.0]; pixel_count];
+    let mut scan = vec![0u8; scan_bytes];
 
-    for _y in 0..h {
+    for y in 0..h {
+        let dy = if flip_y { h - 1 - y } else { y };
+        let row_base = dy * w;
         if pos + 4 > bytes.len() {
             return Err(ImageError::Decoding("truncated HDR pixel data".to_string()));
         }
@@ -204,29 +342,32 @@ pub fn decode_hdr(bytes: &[u8]) -> ImageResult<HdrImage> {
                 }
             }
             for x in 0..w {
-                out.push(rgbe_to_rgb(
+                let dx = if flip_x { w - 1 - x } else { x };
+                out[row_base + dx] = rgbe_to_rgb(
                     scan[x * 4],
                     scan[x * 4 + 1],
                     scan[x * 4 + 2],
                     scan[x * 4 + 3],
-                ));
+                );
             }
         } else {
-            if pos + w * 4 > bytes.len() {
+            let Some(scan_end) = pos.checked_add(scan_bytes) else {
+                return Err(ImageError::Decoding(
+                    "HDR scanline offset overflow".to_string(),
+                ));
+            };
+            if scan_end > bytes.len() {
                 return Err(ImageError::Decoding(
                     "truncated uncompressed HDR scanline".to_string(),
                 ));
             }
             for x in 0..w {
                 let off = pos + x * 4;
-                out.push(rgbe_to_rgb(
-                    bytes[off],
-                    bytes[off + 1],
-                    bytes[off + 2],
-                    bytes[off + 3],
-                ));
+                let dx = if flip_x { w - 1 - x } else { x };
+                out[row_base + dx] =
+                    rgbe_to_rgb(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
             }
-            pos += w * 4;
+            pos = scan_end;
         }
     }
 
@@ -242,6 +383,20 @@ pub fn encode_hdr(img: &HdrImage) -> ImageResult<Vec<u8>> {
     if img.width == 0 || img.height == 0 {
         return Err(ImageError::Encoding(
             "cannot encode zero-sized HDR image".to_string(),
+        ));
+    }
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .ok_or_else(|| ImageError::Parameter("HDR image dimensions overflow".to_string()))?;
+    if img.data.len() != expected {
+        return Err(ImageError::Parameter(
+            format!(
+            "HDR buffer length {} does not match {}x{} (expected {})",
+            img.data.len(),
+            img.width,
+            img.height,
+            expected
+        ),
         ));
     }
     let header = format!(

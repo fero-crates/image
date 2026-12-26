@@ -37,12 +37,15 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
+      - name: Check all targets
+        run: fero check --all-targets --all-features -D warnings
+
       - name: Run tests
         run: |
-          fero check --all-targets --all-features -D warnings
           fero test --all-features --check -D warnings
-          fero check --no-default-features -D warnings
-          fero check --no-default-features -F qoi,jpeg,webp -D warnings
+          fero test --no-default-features --check -D warnings
+          fero test --no-default-features -F exr --check -D warnings
+          fero test --no-default-features -F qoi,jpeg,webp --check -D warnings
 
       - name: Check benchmarks
         run: fero bench --no-run --check -D warnings

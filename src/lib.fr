@@ -3,18 +3,20 @@
 //!
 //! Supported formats:
 //!
-//! * **PNG** ([`png`]): 1/2/4/8/16-bit, grayscale, grayscale+alpha, RGB, RGBA, indexed (`PLTE` +
-//!   `tRNS`), all 5 filters, Adam7 interlacing, and adaptive encoding with CRC-32 validation.
-//! * **JPEG** ([`jpeg`]): baseline (`SOF0`) and progressive (`SOF2`) decoding and baseline
-//!   encoding.
-//! * **HDR** ([`hdr`]): Radiance RGBE floating-point decoding and encoding.
-//! * **OpenEXR** ([`exr`]): scanline `NO_COMPRESSION` / `RLE` / `ZIPS` / `ZIP` decoding and
-//!   encoding (`HALF` `f16` / `FLOAT` `f32` / `UINT`).
-//! * **WebP** ([`webp`]): lossless `VP8L` (RFC 9649) decoding and encoding.
-//! * **QOI** ([`qoi`]): fast lossless RGB/RGBA.
-//! * **BMP** ([`bmp`]): uncompressed 24-bit RGB and 32-bit BGRA.
-//! * **TGA** ([`tga`]): uncompressed and RLE 8/24/32-bit.
-//! * **PPM / PGM** ([`ppm`]): binary Netpbm `P5` and `P6`.
+//! * **PNG** ([`ImageFormat::Png`]): 1/2/4/8/16-bit, grayscale, grayscale+alpha, RGB, RGBA, indexed
+//!   (`PLTE` + `tRNS`), all 5 filters, Adam7 interlacing, and adaptive encoding with CRC-32
+//!   validation.
+//! * **JPEG** ([`ImageFormat::Jpeg`]): baseline (`SOF0`) and progressive (`SOF2`) decoding and
+//!   baseline encoding.
+//! * **HDR** ([`ImageFormat::Hdr`]): Radiance RGBE floating-point decoding and encoding.
+//! * **OpenEXR** ([`ImageFormat::Exr`]): scanline `NO_COMPRESSION` / `RLE` / `ZIPS` / `ZIP`
+//!   decoding and encoding (`HALF` `f16` / `FLOAT` `f32` / `UINT`).
+//! * **WebP** ([`ImageFormat::WebP`]): lossless `VP8L` (RFC 9649) decoding and uncompressed
+//!   lossless encoding.
+//! * **QOI** ([`ImageFormat::Qoi`]): fast lossless RGB/RGBA.
+//! * **BMP** ([`ImageFormat::Bmp`]): uncompressed 24-bit RGB and 32-bit BGRA.
+//! * **TGA** ([`ImageFormat::Tga`]): uncompressed and RLE 8/24/32-bit.
+//! * **PPM / PGM** ([`ImageFormat::Ppm`]): binary Netpbm `P5` and `P6`.
 //!
 //! # Examples
 //!
@@ -23,10 +25,11 @@
 //!
 //! let mut img = Image::new(16, 16, ColorType::Rgba8);
 //! img.put_pixel_rgba(4, 5, [255, 128, 0, 255]);
-//! let png = img.encode(ImageFormat::Png).unwrap();
-//! let decoded = Image::from_memory(&png).unwrap();
-//! assert_eq!(decoded.get_pixel_rgba(4, 5), [255, 128, 0, 255]);
-//! let half = decoded.resize(8, 8, FilterType::Triangle);
+//! if let Ok(png) = img.encode(ImageFormat::Png) {
+//!     let decoded = Image::from_memory(&png).unwrap();
+//!     assert_eq!(decoded.get_pixel_rgba(4, 5), [255, 128, 0, 255]);
+//! }
+//! let half = img.resize(8, 8, FilterType::Triangle);
 //! assert_eq!(half.dimensions(), (8, 8));
 //! ```
 
@@ -94,11 +97,10 @@ impl ImageFormat {
     /// # Examples
     ///
     /// ```
-    /// use image::{ColorType, Image, ImageFormat};
+    /// use image::ImageFormat;
     ///
-    /// let img = Image::new(2, 2, ColorType::Rgba8);
-    /// let png = img.encode(ImageFormat::Png).unwrap();
-    /// assert_eq!(ImageFormat::from_bytes(&png).unwrap(), ImageFormat::Png);
+    /// let png_sig = [137u8, 80, 78, 71, 13, 10, 26, 10];
+    /// assert_eq!(ImageFormat::from_bytes(&png_sig).unwrap(), ImageFormat::Png);
     /// ```
     pub fn from_bytes(bytes: &[u8]) -> ImageResult<ImageFormat> {
         if bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
@@ -155,21 +157,10 @@ impl ImageFormat {
 
 /// Reads and decodes an image from `path`, detecting the format by magic bytes
 /// (falling back to the file extension for headerless formats like TGA).
+///
+/// Equivalent to [`Image::open`].
 pub fn open<P: AsRef<Path>>(path: P) -> ImageResult<Image> {
-    let p = path.as_ref();
-    let bytes = std::fs::read(p)?;
-    if let Ok(fmt) = ImageFormat::from_bytes(&bytes) {
-        return Image::from_memory_with_format(&bytes, fmt);
-    }
-    if let Some(fmt) = ImageFormat::from_path(p) {
-        return Image::from_memory_with_format(&bytes, fmt);
-    }
-    Err(ImageError::Unsupported(
-        format!(
-        "could not detect image format for '{}'",
-        p.display()
-    ),
-    ))
+    Image::open(path)
 }
 
 pub(crate) fn decode_with_format(bytes: &[u8], format: ImageFormat) -> ImageResult<Image> {

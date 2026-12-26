@@ -1,8 +1,4 @@
-use std::io::Write;
-
-use compress::{Compression, write::ZlibEncoder};
-use crc32::Hasher as Crc32;
-use image::{Color, ColorType, FilterType, Image, ImageError, ImageFormat, bmp, png, ppm, qoi, tga};
+use image::{Color, ColorType, FilterType, Image, ImageFormat};
 
 fn make_gradient_image(w: u32, h: u32, color: ColorType) -> Image {
     let mut img = Image::new(w, h, color);
@@ -18,7 +14,10 @@ fn make_gradient_image(w: u32, h: u32, color: ColorType) -> Image {
     img
 }
 
+#[cfg(feature = "png")]
 fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8], data: &[u8]) {
+    use crc32::Hasher as Crc32;
+
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(ctype);
     out.extend_from_slice(data);
@@ -28,7 +27,12 @@ fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8], data: &[u8]) {
     out.extend_from_slice(&crc.finalize().to_be_bytes());
 }
 
+#[cfg(feature = "png")]
 fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+
+    use compress::{Compression, write::ZlibEncoder};
+
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data).unwrap();
     enc.finish().unwrap()
@@ -74,6 +78,9 @@ fn color_and_conversions() {
 
 #[test]
 fn buffer_pixel_ops_and_transforms() {
+    let grad = make_gradient_image(8, 6, ColorType::Rgba8);
+    assert_eq!(grad.dimensions(), (8, 6));
+
     let mut img = Image::new(4, 3, ColorType::Rgba8);
     img.put_pixel_rgba(0, 0, [10, 20, 30, 255]);
     img.put_pixel_rgba(3, 0, [40, 50, 60, 200]);
@@ -126,12 +133,38 @@ fn buffer_pixel_ops_and_transforms() {
         }
     }
 
-    // from_raw length mismatch
+    // copy_from, overlay (alpha blending), and generate_mipmaps
+    let mut canvas = Image::from_rgba_fill(16, 16, ColorType::Rgba8, [0, 0, 200, 255]);
+    let patch = Image::from_rgba_fill(4, 4, ColorType::Rgba8, [200, 0, 0, 128]);
+    canvas.overlay(&patch, 2, 2);
+    let blended = canvas.get_pixel_rgba(3, 3);
+    assert!(blended[0] > 80 && blended[2] > 80 && blended[3] == 255);
+
+    let mut atlas = Image::new(16, 16, ColorType::Rgba8);
+    let tile = Image::from_rgba_fill(4, 4, ColorType::Rgba8, [10, 20, 30, 255]);
+    atlas.copy_from(&tile, 4, 4).unwrap();
+    assert_eq!(atlas.get_pixel_rgba(5, 5), [10, 20, 30, 255]);
+
+    let mips = canvas.generate_mipmaps(FilterType::Triangle);
+    assert_eq!(mips.len(), 5); // 16, 8, 4, 2, 1
+    assert_eq!(mips[0].dimensions(), (16, 16));
+    assert_eq!(mips[4].dimensions(), (1, 1));
+
+    // from_raw length mismatch & format extension sniffing
     assert!(Image::from_raw(4, 4, ColorType::Rgba8, vec![0u8; 10]).is_err());
+    assert_eq!(ImageFormat::from_extension("PNG"), Some(ImageFormat::Png));
+    assert_eq!(ImageFormat::from_extension("qoi"), Some(ImageFormat::Qoi));
+    assert_eq!(ImageFormat::from_extension("bmp"), Some(ImageFormat::Bmp));
+    assert_eq!(ImageFormat::from_extension("tga"), Some(ImageFormat::Tga));
+    assert_eq!(ImageFormat::from_extension("pgm"), Some(ImageFormat::Ppm));
+    assert_eq!(ImageFormat::from_extension("unknown"), None);
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn png_roundtrip_all_color_types() {
+    use image::png;
+
     for color in [
         ColorType::L8,
         ColorType::La8,
@@ -146,8 +179,11 @@ fn png_roundtrip_all_color_types() {
     }
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn png_indexed_trns_16bit_and_adam7() {
+    use image::{ImageError, png};
+
     // 1. 4-bit indexed PNG with PLTE + tRNS (4x2 image)
     let mut indexed_png = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let mut ihdr = Vec::new();
@@ -201,16 +237,6 @@ fn png_indexed_trns_16bit_and_adam7() {
     assert_eq!(dec16.get_pixel_rgba(1, 0), [0xfe, 0x80, 0x00, 0x40]);
 
     // 3. Adam7 interlaced 2x2 RGB PNG
-    // Pass 1: (0,0) -> 1x1
-    // Pass 2..4: empty for 2x2
-    // Pass 5: (0,1) -> 1x1 (y=1, x=0) wait: Adam7 starts:
-    // Pass 1: x0=0,y0=0,dx=8,dy=8 -> (0,0)
-    // Pass 2: x0=4,y0=0 -> empty
-    // Pass 3: x0=0,y0=4 -> empty
-    // Pass 4: x0=2,y0=0 -> empty
-    // Pass 5: x0=0,y0=2 -> empty
-    // Pass 6: x0=1,y0=0,dx=2,dy=2 -> (1,0)
-    // Pass 7: x0=0,y0=1,dx=1,dy=2 -> (0,1), (1,1)
     let mut adam7 = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let mut ihdr_a7 = Vec::new();
     ihdr_a7.extend_from_slice(&2u32.to_be_bytes());
@@ -237,9 +263,11 @@ fn png_indexed_trns_16bit_and_adam7() {
     assert!(matches!(png::decode(&bad), Err(ImageError::Decoding(_))));
 }
 
+#[cfg(feature = "qoi")]
 #[test]
-fn qoi_bmp_tga_ppm_roundtrips() {
-    // QOI (RGB8 & RGBA8, with repeated runs and gradients)
+fn qoi_roundtrip() {
+    use image::qoi;
+
     for color in [ColorType::Rgb8, ColorType::Rgba8] {
         let mut img = make_gradient_image(33, 25, color);
         for x in 0..20 {
@@ -249,6 +277,12 @@ fn qoi_bmp_tga_ppm_roundtrips() {
         assert_eq!(ImageFormat::from_bytes(&encoded).unwrap(), ImageFormat::Qoi);
         assert_eq!(Image::from_memory(&encoded).unwrap(), img);
     }
+}
+
+#[cfg(all(feature = "bmp", feature = "tga", feature = "ppm"))]
+#[test]
+fn bmp_tga_ppm_roundtrips_and_overflow_guards() {
+    use image::{bmp, ppm, tga};
 
     // BMP (24-bit RGB with unaligned width 13 for row padding, and 32-bit RGBA)
     let bmp_rgb = make_gradient_image(13, 9, ColorType::Rgb8);
@@ -259,6 +293,12 @@ fn qoi_bmp_tga_ppm_roundtrips() {
     let bmp_rgba = make_gradient_image(11, 7, ColorType::Rgba8);
     let bmp_rgba_bytes = bmp::encode(&bmp_rgba).unwrap();
     assert_eq!(Image::from_memory(&bmp_rgba_bytes).unwrap(), bmp_rgba);
+
+    // Crafted BMP header with huge dimensions must return Err, not panic
+    let mut bad_bmp = bmp_bytes.clone();
+    bad_bmp[18..22].copy_from_slice(&0x7fff_ffffi32.to_le_bytes());
+    bad_bmp[22..26].copy_from_slice(&0x7fff_ffffi32.to_le_bytes());
+    assert!(bmp::decode(&bad_bmp).is_err());
 
     // TGA (L8, RGB8, RGBA8 via RLE)
     for color in [ColorType::L8, ColorType::Rgb8, ColorType::Rgba8] {
@@ -283,45 +323,42 @@ fn qoi_bmp_tga_ppm_roundtrips() {
     let dec_ppm = ppm::decode(&commented).unwrap();
     assert_eq!(dec_ppm.get_pixel_rgba(0, 0), [255, 0, 0, 255]);
     assert_eq!(dec_ppm.get_pixel_rgba(1, 0), [0, 255, 0, 255]);
+
+    // Crafted PPM with huge dimensions must return Err, not panic
+    assert!(ppm::decode(b"P6\n4294967295 4294967295\n255\n\x00").is_err());
 }
 
+#[cfg(all(feature = "png", feature = "tga"))]
 #[test]
 fn file_save_open_and_extension_detection() {
-    assert_eq!(ImageFormat::from_extension("PNG"), Some(ImageFormat::Png));
-    assert_eq!(ImageFormat::from_extension("qoi"), Some(ImageFormat::Qoi));
-    assert_eq!(ImageFormat::from_extension("bmp"), Some(ImageFormat::Bmp));
-    assert_eq!(ImageFormat::from_extension("tga"), Some(ImageFormat::Tga));
-    assert_eq!(ImageFormat::from_extension("pgm"), Some(ImageFormat::Ppm));
-    assert_eq!(ImageFormat::from_extension("unknown"), None);
-
     let dir = std::env::temp_dir();
     let img = make_gradient_image(16, 12, ColorType::Rgba8);
 
     let png_path = dir.join("fero_image_test_roundtrip.png");
     img.save(&png_path).unwrap();
-    let loaded_png = image::open(&png_path).unwrap();
+    let loaded_png = Image::open(&png_path).unwrap();
     assert_eq!(loaded_png, img);
+    assert_eq!(image::open(&png_path).unwrap(), img);
     let _ = std::fs::remove_file(&png_path);
 
     let tga_path = dir.join("fero_image_test_roundtrip.tga");
     img.save(&tga_path).unwrap();
-    let loaded_tga = image::open(&tga_path).unwrap();
+    let loaded_tga = Image::open(&tga_path).unwrap();
     assert_eq!(loaded_tga, img);
     let _ = std::fs::remove_file(&tga_path);
 }
 
+#[cfg(feature = "jpeg")]
 #[test]
-fn jpeg_hdr_overlay_and_mipmaps() {
-    use image::{HdrImage, hdr, jpeg};
+fn jpeg_roundtrip_quality() {
+    use image::jpeg;
 
-    // 1. JPEG encode/decode roundtrip (lossy, check close tolerance on smooth image)
     let smooth = make_gradient_image(32, 24, ColorType::Rgb8);
     let jpg = jpeg::encode_with_quality(&smooth, 95).unwrap();
     assert_eq!(ImageFormat::from_bytes(&jpg).unwrap(), ImageFormat::Jpeg);
     let dec_jpg = Image::from_memory(&jpg).unwrap();
     assert_eq!(dec_jpg.dimensions(), (32, 24));
     assert_eq!(dec_jpg.color(), ColorType::Rgb8);
-    // Check average error is small at quality 95
     let mut sum_err: u64 = 0;
     let a = smooth.as_bytes();
     let b = dec_jpg.as_bytes();
@@ -330,41 +367,52 @@ fn jpeg_hdr_overlay_and_mipmaps() {
     }
     let mean_err = sum_err as f32 / a.len() as f32;
     assert!(mean_err < 12.0, "JPEG mean abs error too high: {}", mean_err);
+}
 
-    // 2. Radiance HDR float roundtrip (values > 1.0!)
+#[cfg(feature = "hdr")]
+#[test]
+fn hdr_roundtrip_and_orientation_handling() {
+    use image::{HdrImage, hdr};
+
     let mut hdr_img = HdrImage::new(8, 4);
     hdr_img.put_pixel(0, 0, [4.0, 2.0, 0.5]);
     hdr_img.put_pixel(7, 3, [0.25, 8.0, 1.0]);
     let hdr_bytes = hdr::encode_hdr(&hdr_img).unwrap();
     assert_eq!(ImageFormat::from_bytes(&hdr_bytes).unwrap(), ImageFormat::Hdr);
     let dec_hdr = hdr::decode_hdr(&hdr_bytes).unwrap();
-    assert_eq!((dec_hdr.width, dec_hdr.height), (8, 4));
+    assert_eq!(dec_hdr.dimensions(), (8, 4));
     let p0 = dec_hdr.get_pixel(0, 0);
     assert!((p0[0] - 4.0).abs() < 0.1 && (p0[1] - 2.0).abs() < 0.1 && (p0[2] - 0.5).abs() < 0.05);
     let ldr = Image::from_memory(&hdr_bytes).unwrap();
     assert_eq!(ldr.dimensions(), (8, 4));
 
-    // 3. copy_from, overlay (alpha blending), and generate_mipmaps
-    let mut canvas = Image::from_rgba_fill(16, 16, ColorType::Rgba8, [0, 0, 200, 255]);
-    let patch = Image::from_rgba_fill(4, 4, ColorType::Rgba8, [200, 0, 0, 128]);
-    canvas.overlay(&patch, 2, 2);
-    let blended = canvas.get_pixel_rgba(3, 3);
-    assert!(blended[0] > 80 && blended[2] > 80 && blended[3] == 255);
+    // +Y (bottom-up) and -X (right-to-left) orientation must flip into top-left origin
+    let mut flipped = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+Y 2 -X 2\n".to_vec();
+    // Row 0 in stream = bottom row (y=1), pixels right-to-left: (1,1)=bright red, (0,1)=black
+    flipped.extend_from_slice(&[200, 0, 0, 129]);
+    flipped.extend_from_slice(&[0, 0, 0, 0]);
+    // Row 1 in stream = top row (y=0), pixels right-to-left: (1,0)=black, (0,0)=bright blue
+    flipped.extend_from_slice(&[0, 0, 0, 0]);
+    flipped.extend_from_slice(&[0, 0, 200, 129]);
+    let dec_flipped = hdr::decode_hdr(&flipped).unwrap();
+    assert!(dec_flipped.get_pixel(0, 0)[2] > 1.0);
+    assert!(dec_flipped.get_pixel(1, 1)[0] > 1.0);
 
-    let mut atlas = Image::new(16, 16, ColorType::Rgba8);
-    let tile = Image::from_rgba_fill(4, 4, ColorType::Rgba8, [10, 20, 30, 255]);
-    atlas.copy_from(&tile, 4, 4).unwrap();
-    assert_eq!(atlas.get_pixel_rgba(5, 5), [10, 20, 30, 255]);
-
-    let mips = canvas.generate_mipmaps(FilterType::Triangle);
-    assert_eq!(mips.len(), 5); // 16, 8, 4, 2, 1
-    assert_eq!(mips[0].dimensions(), (16, 16));
-    assert_eq!(mips[4].dimensions(), (1, 1));
+    // Transposed and invalid orientations must be rejected
+    let transposed = b"#?RADIANCE\n\n+X 2 -Y 2\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    assert!(hdr::decode_hdr(transposed).is_err());
+    let invalid_ori = b"#?RADIANCE\n\nFOO 2 BAR 2\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    assert!(hdr::decode_hdr(invalid_ori).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    feature = "bmp",
+    feature = "jpeg",
+    feature = "png"
+))]
 #[test]
-fn external_sips_jpeg_and_png_cross_compatibility() {
+async fn external_sips_jpeg_and_png_cross_compatibility() {
     use std::process::Command;
 
     let dir = std::env::temp_dir();
@@ -387,31 +435,29 @@ fn external_sips_jpeg_and_png_cross_compatibility() {
     }
     img.save(&src_bmp).unwrap();
 
-    let s1 = std::task::block_on(
-        Command::new("sips")
-            .args(["-s", "format", "jpeg", "-s", "formatOptions", "95"])
-            .arg(&src_bmp)
-            .arg("--out")
-            .arg(&ext_jpg)
-            .output(),
-    );
-    let s2 = std::task::block_on(
-        Command::new("sips")
-            .args(["-s", "format", "png"])
-            .arg(&src_bmp)
-            .arg("--out")
-            .arg(&ext_png)
-            .output(),
-    );
+    let s1 = Command::new("sips")
+        .args(["-s", "format", "jpeg", "-s", "formatOptions", "95"])
+        .arg(&src_bmp)
+        .arg("--out")
+        .arg(&ext_jpg)
+        .output()
+        .await;
+    let s2 = Command::new("sips")
+        .args(["-s", "format", "png"])
+        .arg(&src_bmp)
+        .arg("--out")
+        .arg(&ext_png)
+        .output()
+        .await;
 
     if let (Ok(o1), Ok(o2)) = (s1, s2) {
         if o1.status.success() && o2.status.success() {
-            let dec_png = image::open(&ext_png).unwrap();
+            let dec_png = Image::open(&ext_png).unwrap();
             assert_eq!(dec_png.dimensions(), (32, 32));
             assert_eq!(dec_png.get_pixel_rgba(4, 16), [240, 120, 20, 255]);
             assert_eq!(dec_png.get_pixel_rgba(24, 16), [20, 80, 230, 255]);
 
-            let dec_jpg = image::open(&ext_jpg).unwrap();
+            let dec_jpg = Image::open(&ext_jpg).unwrap();
             assert_eq!(dec_jpg.dimensions(), (32, 32));
             let left = dec_jpg.get_pixel_rgba(4, 16);
             let right = dec_jpg.get_pixel_rgba(24, 16);
@@ -425,9 +471,10 @@ fn external_sips_jpeg_and_png_cross_compatibility() {
     let _ = std::fs::remove_file(&ext_png);
 }
 
+#[cfg(feature = "exr")]
 #[test]
-fn webp_and_exr_roundtrips_and_f16() {
-    use image::{ExrImage, exr, webp};
+fn exr_roundtrip_f16_and_overflow_guards() {
+    use image::{ExrImage, exr};
 
     // 1. IEEE 754 f16 <-> f32 exactness
     for &v in [0.0f32, 1.0, -1.0, 0.5, 2.5, 65504.0, 0.00006103515625].iter() {
@@ -462,7 +509,7 @@ fn webp_and_exr_roundtrips_and_f16() {
     assert_eq!(ImageFormat::from_extension("EXR"), Some(ImageFormat::Exr));
 
     let dec_exr = exr::decode_exr(&exr_bytes).unwrap();
-    assert_eq!((dec_exr.width, dec_exr.height), (20, 18));
+    assert_eq!(dec_exr.dimensions(), (20, 18));
     let p_a = dec_exr.get_pixel(12, 17);
     assert!((p_a[0] - 3.0).abs() < 0.01);
     assert!((p_a[1] - 8.5).abs() < 0.02);
@@ -472,9 +519,55 @@ fn webp_and_exr_roundtrips_and_f16() {
     let ldr_exr = Image::from_memory(&exr_bytes).unwrap();
     assert_eq!(ldr_exr.dimensions(), (20, 18));
     assert_eq!(ldr_exr.color(), ColorType::Rgba8);
-    assert_eq!(dec_exr.to_hdr_image().width, 20);
+    assert_eq!(dec_exr.to_hdr_image().width(), 20);
 
-    // 3. WebP lossless VP8L roundtrip (gradient with varying alpha + solid color)
+    // 3. Crafted EXR with negative packed_size must fail cleanly instead of overflowing
+    let mut small = ExrImage::new(2, 2);
+    small.put_pixel(0, 0, [1.0, 0.5, 0.25, 1.0]);
+    let mut bad_exr = exr::encode_exr(&small).unwrap();
+    // Locate first scanline block offset from the end of header: find offset table entry
+    // For a 2x2 image (1 block), the 8-byte offset table precedes the scanline block.
+    // Overwrite packed_size (at blk_off + 4..blk_off + 8) with -1i32.
+    let mut hdr_end = 8usize;
+    while hdr_end < bad_exr.len() && bad_exr[hdr_end] != 0 {
+        // skip attr name
+        while bad_exr[hdr_end] != 0 {
+            hdr_end += 1;
+        }
+        hdr_end += 1;
+        // skip attr type
+        while bad_exr[hdr_end] != 0 {
+            hdr_end += 1;
+        }
+        hdr_end += 1;
+        let sz = u32::from_le_bytes([
+            bad_exr[hdr_end],
+            bad_exr[hdr_end + 1],
+            bad_exr[hdr_end + 2],
+            bad_exr[hdr_end + 3],
+        ]) as usize;
+        hdr_end += 4 + sz;
+    }
+    hdr_end += 1; // end-of-header null byte
+    let blk_off = u64::from_le_bytes([
+        bad_exr[hdr_end],
+        bad_exr[hdr_end + 1],
+        bad_exr[hdr_end + 2],
+        bad_exr[hdr_end + 3],
+        bad_exr[hdr_end + 4],
+        bad_exr[hdr_end + 5],
+        bad_exr[hdr_end + 6],
+        bad_exr[hdr_end + 7],
+    ]) as usize;
+    bad_exr[blk_off + 4..blk_off + 8].copy_from_slice(&(-1i32).to_le_bytes());
+    assert!(exr::decode_exr(&bad_exr).is_err());
+}
+
+#[cfg(feature = "webp")]
+#[test]
+fn webp_roundtrip() {
+    use image::webp;
+
     let grad = make_gradient_image(23, 19, ColorType::Rgba8);
     let webp_bytes = webp::encode(&grad).unwrap();
     assert_eq!(ImageFormat::from_bytes(&webp_bytes).unwrap(), ImageFormat::WebP);
